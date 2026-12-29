@@ -6,7 +6,7 @@ import {
   LayoutDashboard, Users, GraduationCap, ClipboardCheck,
   DollarSign, FileText, CalendarDays, Bell, BarChart3, Settings,
   LogOut, ChevronLeft, ChevronRight, UserCheck, Upload, Receipt,
-  PenSquare, Clock, FileUp, Scroll
+  PenSquare, Clock, FileUp, Scroll, ArrowUpCircle, History, Wallet
 } from 'lucide-react';
 
 const MENU_CONFIG = {
@@ -22,7 +22,10 @@ const MENU_CONFIG = {
     { label: 'Fee Management', path: '/admin/fees', icon: DollarSign },
     { label: 'Special Fees', path: '/admin/special-fees', icon: DollarSign },
     { label: 'Pending Fees', path: '/admin/pending-fees', icon: DollarSign },
+    { label: 'Old Fees Collection', path: '/admin/old-fees', icon: History },
     { label: 'Fee Analytics', path: '/admin/fee-analytics', icon: Receipt },
+    { label: 'Expense Tracker', path: '/admin/expenses', icon: Wallet },
+    { label: 'Student Promotions', path: '/admin/promotions', icon: ArrowUpCircle },
     { label: 'Exams & Results', path: '/admin/exams', icon: FileText },
     { label: 'TC Management', path: '/admin/tc', icon: Scroll },
 
@@ -34,6 +37,8 @@ const MENU_CONFIG = {
     { label: 'Student Admissions', path: '/clerk/admissions', icon: UserCheck },
     { label: 'Student Records', path: '/clerk/records', icon: Users },
     { label: 'Fee Collection', path: '/clerk/fees', icon: DollarSign },
+    { label: 'Old Fees Collection', path: '/clerk/old-fees', icon: History },
+    { label: 'My Expenses', path: '/clerk/expenses', icon: Wallet },
     { label: 'Documents', path: '/clerk/documents', icon: FileUp },
     { label: 'Receipts', path: '/clerk/receipts', icon: Receipt },
   ],

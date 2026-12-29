@@ -8,6 +8,14 @@ const Assignment = require('../models/Assignment');
 const isValidObjectId = (value) => mongoose.Types.ObjectId.isValid(value);
 
 const handleError = (res, error) => {
+  if (error && error.code === 11000) {
+    return res.status(409).json({
+      success: false,
+      message: 'Duplicate record already exists',
+      data: null,
+    });
+  }
+
   const statusCode = error.statusCode || 500;
 
   return res.status(statusCode).json({
@@ -302,31 +310,22 @@ const deleteSubject = async (req, res) => {
   }
 };
 
+const {
+  createValidatedAssignment,
+  updateValidatedAssignment,
+  deleteValidatedAssignment,
+} = require('../services/assignment.service');
+
 const createAssignment = async (req, res) => {
   try {
-    const { teacherId, classId, subjectId } = req.body;
-
-    if (!teacherId || !classId || !subjectId) {
-      return res.status(400).json({
-        success: false,
-        message: 'teacherId, classId and subjectId are required',
-        data: null,
-      });
-    }
-
-    if (!isValidObjectId(teacherId) || !isValidObjectId(classId) || !isValidObjectId(subjectId)) {
-      return res.status(400).json({
-        success: false,
-        message: 'teacherId, classId and subjectId must be valid ids',
-        data: null,
-      });
-    }
-
-    await ensureTeacherExists(teacherId);
-    await ensureClassExists(classId);
-    await ensureSubjectExists(subjectId);
-
-    const assignment = await Assignment.create({ teacherId, classId, subjectId });
+    const { teacherId, classId, subjectId, sections, isClassTeacher } = req.body;
+    const assignment = await createValidatedAssignment({
+      teacherId,
+      classId,
+      subjectId,
+      sections,
+      isClassTeacher,
+    });
 
     return res.status(201).json({
       success: true,
@@ -340,8 +339,9 @@ const createAssignment = async (req, res) => {
 
 const getAllAssignments = async (req, res) => {
   try {
-    const assignments = await Assignment.find()
-      .populate('teacherId', 'name email role')
+    const filter = req.user?.role === 'teacher' ? { teacherId: req.user._id } : {};
+    const assignments = await Assignment.find(filter)
+      .populate('teacherId', 'name email role status')
       .populate('classId')
       .populate('subjectId')
       .sort({ createdAt: -1 });
@@ -365,12 +365,23 @@ const getAssignmentById = async (req, res) => {
     }
 
     const assignment = await Assignment.findById(id)
-      .populate('teacherId', 'name email role')
+      .populate('teacherId', 'name email role status')
       .populate('classId')
       .populate('subjectId');
 
     if (!assignment) {
       return res.status(404).json({ success: false, message: 'Assignment not found', data: null });
+    }
+
+    if (
+      req.user?.role === 'teacher' &&
+      String(assignment.teacherId?._id || assignment.teacherId) !== String(req.user._id)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Teachers can only view their own assignments',
+        data: null,
+      });
     }
 
     return res.status(200).json({
@@ -385,52 +396,7 @@ const getAssignmentById = async (req, res) => {
 
 const updateAssignment = async (req, res) => {
   try {
-    const { id } = req.params;
-
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: 'Invalid assignment id', data: null });
-    }
-
-    const updates = {};
-
-    if (req.body.teacherId !== undefined) {
-      if (!isValidObjectId(req.body.teacherId)) {
-        return res.status(400).json({ success: false, message: 'Invalid teacherId', data: null });
-      }
-
-      await ensureTeacherExists(req.body.teacherId);
-      updates.teacherId = req.body.teacherId;
-    }
-
-    if (req.body.classId !== undefined) {
-      if (!isValidObjectId(req.body.classId)) {
-        return res.status(400).json({ success: false, message: 'Invalid classId', data: null });
-      }
-
-      await ensureClassExists(req.body.classId);
-      updates.classId = req.body.classId;
-    }
-
-    if (req.body.subjectId !== undefined) {
-      if (!isValidObjectId(req.body.subjectId)) {
-        return res.status(400).json({ success: false, message: 'Invalid subjectId', data: null });
-      }
-
-      await ensureSubjectExists(req.body.subjectId);
-      updates.subjectId = req.body.subjectId;
-    }
-
-    const assignment = await Assignment.findByIdAndUpdate(id, updates, {
-      new: true,
-      runValidators: true,
-    })
-      .populate('teacherId', 'name email role')
-      .populate('classId')
-      .populate('subjectId');
-
-    if (!assignment) {
-      return res.status(404).json({ success: false, message: 'Assignment not found', data: null });
-    }
+    const assignment = await updateValidatedAssignment(req.params.id, req.body);
 
     return res.status(200).json({
       success: true,
@@ -444,20 +410,7 @@ const updateAssignment = async (req, res) => {
 
 const deleteAssignment = async (req, res) => {
   try {
-    const { id } = req.params;
-
-    if (!isValidObjectId(id)) {
-      return res.status(400).json({ success: false, message: 'Invalid assignment id', data: null });
-    }
-
-    const assignment = await Assignment.findByIdAndDelete(id)
-      .populate('teacherId', 'name email role')
-      .populate('classId')
-      .populate('subjectId');
-
-    if (!assignment) {
-      return res.status(404).json({ success: false, message: 'Assignment not found', data: null });
-    }
+    const assignment = await deleteValidatedAssignment(req.params.id);
 
     return res.status(200).json({
       success: true,

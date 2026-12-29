@@ -4,6 +4,8 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const { rateLimit } = require('express-rate-limit');
 const compression = require('compression');
+const mongoSanitize = require('express-mongo-sanitize');
+const mongoose = require('mongoose');
 
 const authRoutes = require('./routes/auth.routes');
 const classRoutes = require('./routes/class.routes');
@@ -25,6 +27,8 @@ const staffRoutes = require('./routes/staff.routes');
 const settingRoutes = require('./routes/setting.routes');
 const academicRoutes = require('./routes/academic.routes');
 const classFeeRoutes = require('./routes/classFee.routes');
+const oldFeesRoutes = require('./routes/oldFees.routes');
+const promotionRoutes = require('./routes/promotion.routes');
 const notFoundHandler = require('./middleware/notFound.middleware');
 const errorHandler = require('./middleware/errorHandler.middleware');
 
@@ -39,10 +43,18 @@ if (process.env.TRUST_PROXY === 'true') {
 app.disable('x-powered-by');
 
 // Global middlewares.
-const allowedOrigins = (process.env.CORS_ORIGIN || 'http://localhost:5173')
-	.split(',')
-	.map((origin) => origin.trim())
-	.filter(Boolean);
+const normalizeOrigin = (origin) => String(origin || '').trim().replace(/\/+$/, '');
+
+const getAllowedOrigins = () => {
+	const raw = process.env.CORS_ORIGIN !== undefined
+		? process.env.CORS_ORIGIN
+		: (isProduction ? '' : 'http://localhost:5173');
+
+	return raw
+		.split(',')
+		.map(normalizeOrigin)
+		.filter(Boolean);
+};
 
 const globalWindowMinutes = Number(process.env.RATE_LIMIT_WINDOW_MINUTES || 15);
 const globalMaxRequests = Number(process.env.RATE_LIMIT_MAX || 300);
@@ -86,32 +98,54 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 app.use(cors({
-  origin: function(origin, callback) {
-    if (
-      !origin ||
-      origin.includes("vercel.app") ||
-      origin === "http://localhost:5173"
-    ) {
-      callback(null, true);
-    } else {
-      callback(new Error("Not allowed by CORS"));
-    }
-  },
-  credentials: true
+	origin(origin, callback) {
+		if (!origin) {
+			return callback(null, true);
+		}
+
+		const normalizedOrigin = normalizeOrigin(origin);
+		const allowedOrigins = getAllowedOrigins();
+
+		if (allowedOrigins.includes(normalizedOrigin)) {
+			return callback(null, true);
+		}
+
+		const error = new Error('Not allowed by CORS');
+		error.statusCode = 403;
+		return callback(error);
+	},
+	credentials: true,
 }));
 app.use(express.json({ limit: `${bodyLimitMb}mb` }));
 app.use(express.urlencoded({ extended: true, limit: `${bodyLimitMb}mb` }));
+
+// Express 5 compatibility: req.query is getter-only, so sanitize in place instead of reassigning.
+app.use((req, _res, next) => {
+	if (req.body && typeof req.body === 'object') {
+		mongoSanitize.sanitize(req.body);
+	}
+	if (req.params && typeof req.params === 'object') {
+		mongoSanitize.sanitize(req.params);
+	}
+	if (req.query && typeof req.query === 'object') {
+		mongoSanitize.sanitize(req.query);
+	}
+	return next();
+});
 
 // Production hardening: compress payloads
 app.use(compression());
 
 app.use('/api', globalLimiter);
 app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/register', authLimiter);
 
-// Basic health route.
+// Basic health route (preserves HTTP 200 for liveness while reporting MongoDB readiness).
 app.get('/api/health', (req, res) => {
 	return res.status(200).json({
 		message: 'API working',
+		dbReady: Boolean(mongoose && mongoose.connection && mongoose.connection.readyState === 1),
+		uptime: process.uptime(),
 	});
 });
 app.use('/api/auth', authRoutes);
@@ -134,6 +168,8 @@ app.use('/api/staff', staffRoutes);
 app.use('/api/settings', settingRoutes);
 app.use('/api/academic', academicRoutes);
 app.use('/api/class-fees', classFeeRoutes);
+app.use('/api/old-fees', oldFeesRoutes);
+app.use('/api/promotions', promotionRoutes);
 
 // Error handling middlewares should stay at the end.
 app.use(notFoundHandler);

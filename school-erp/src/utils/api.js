@@ -1,8 +1,9 @@
 import axios from 'axios';
 
 const API = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'https://my-backend.onrender.com',
+  baseURL: import.meta.env.VITE_API_URL || 'https://school-erp-backend.onrender.com',
   withCredentials: true,
+  timeout: 30000,
   headers: {
     'Content-Type': 'application/json',
   },

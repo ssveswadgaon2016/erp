@@ -9,8 +9,6 @@
     /* =============================================
        PRINT & PAGE SETUP
        ============================================= */
-    @import url('https://fonts.googleapis.com/css2?family=Times+New+Roman&display=swap');
-
     @page {
       size: A4 portrait;
       margin: 6mm 8mm 6mm 8mm;
@@ -495,7 +493,7 @@
   <div class="page-wrapper">
 
     <div class="watermark-overlay">
-      <img src="{{logo_base64}}" alt="watermark" />
+      {{#logo_base64}}<img src="{{logo_base64}}" alt="watermark" />{{/logo_base64}}
     </div>
 
     <!-- =============================================

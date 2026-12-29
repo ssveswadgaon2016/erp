@@ -6,7 +6,7 @@ import { Save, CheckCircle, Search } from 'lucide-react';
 import {
   getClasses,
   getExams,
-  getSubjects,
+  getMyTeacherAssignments,
   getMarksByExamAndClass,
   getStudents,
   saveMarksBulk,
@@ -49,7 +49,7 @@ const TeacherMarks = () => {
   const [classOptions, setClassOptions] = useState([]);
   const [examOptions, setExamOptions] = useState([]);
   const [subjectOptions, setSubjectOptions] = useState([]);
-  const [allSystemSubjects, setAllSystemSubjects] = useState([]);
+  const [myAssignments, setMyAssignments] = useState([]);
   
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -69,13 +69,35 @@ const TeacherMarks = () => {
     setError('');
 
     try {
-      const [classes, exams, subjects] = await Promise.all([
+      const [classes, exams, assignments] = await Promise.all([
         getClasses(),
         getExams({ status: 'Active,In Progress' }),
-        getSubjects(),
+        getMyTeacherAssignments(),
       ]);
 
-      const classesList = classes.flatMap((item) => {
+      const classListMap = new Map();
+      for (const a of assignments) {
+        const cls = a?.classId;
+        if (!cls || !cls._id || !cls.name) continue;
+        const classSections = Array.isArray(cls.sections) ? cls.sections : [];
+        if (classSections.length === 0) {
+          const val = `${cls.name}::`;
+          if (!classListMap.has(val)) {
+            classListMap.set(val, { value: val, label: cls.name, classObj: { id: cls._id, ...cls } });
+          }
+        } else if (Array.isArray(a.sections)) {
+          for (const sec of a.sections) {
+            if (!classSections.includes(sec)) continue;
+            const val = `${cls.name}::${sec}`;
+            if (!classListMap.has(val)) {
+              classListMap.set(val, { value: val, label: `${cls.name}-${sec}`, classObj: { id: cls._id, ...cls } });
+            }
+          }
+        }
+      }
+
+      const assignedClassesList = Array.from(classListMap.values());
+      const fallbackClassesList = classes.flatMap((item) => {
         if (!item.sections || item.sections.length === 0) {
           return [{ value: `${item.name}::`, label: item.name, classObj: item }];
         }
@@ -86,10 +108,11 @@ const TeacherMarks = () => {
         }));
       });
 
-      setClassOptions(classesList);
+      const finalClassOptions = assignedClassesList.length > 0 ? assignedClassesList : fallbackClassesList;
+      setMyAssignments(assignments);
+      setClassOptions(finalClassOptions);
       setExamOptions(exams);
-      setAllSystemSubjects(subjects.map((sub) => ({ name: sub.name, maxMarks: 100, passMarks: 35 })));
-      setSelectedClass((prev) => prev || classesList[0]?.value || '');
+      setSelectedClass((prev) => prev || finalClassOptions[0]?.value || '');
       setSelectedExam((prev) => prev || exams[0]?.name || '');
     } catch (err) {
       setError(err.message || 'Unable to load class and exam data.');
@@ -125,26 +148,46 @@ const TeacherMarks = () => {
         getStudents({ class: selectedClassName, section: selectedSection, limit: 1000 }),
         getMarksByExamAndClass({
           className: selectedClassName,
-          section: selectedSection || 'A',
+          section: selectedSection,
           examName: selectedExam,
         }),
       ]);
 
       let subjectsToRender = [];
       let backendStatus = 'Draft';
-      
-      // Determine columns (subjectOptions)
+
+      // Authoritative subject scope for the selected class & section from teacher's Assignments
+      const matchingAssignments = myAssignments.filter((a) => {
+        const aClassId = String(a?.classId?._id || a?.classId || '');
+        if (!classId || aClassId !== String(classId)) return false;
+        const clsSections = Array.isArray(classOpt?.classObj?.sections) ? classOpt.classObj.sections : [];
+        if (clsSections.length === 0) return !Array.isArray(a.sections) || a.sections.length === 0;
+        return Array.isArray(a.sections) && a.sections.includes(selectedSection);
+      });
+
+      const assignedSubjectNames = [...new Set(
+        matchingAssignments
+          .map((a) => String(a?.subjectId?.name || '').trim())
+          .filter(Boolean)
+      )];
+
+      const assignedSubjectMap = new Map(assignedSubjectNames.map((n) => [n.toLowerCase(), n]));
+
       if (exam && classId && Array.isArray(exam.classSubjectConfig) && exam.classSubjectConfig.length > 0) {
         const classConfig = exam.classSubjectConfig.find(
           (c) => String(c.classId?._id || c.classId) === String(classId)
         );
-        if (classConfig && classConfig.subjects.length > 0) {
-          subjectsToRender = classConfig.subjects;
+        const configuredSubjects = classConfig?.subjects || [];
+        const matchedConfigured = configuredSubjects.filter((s) =>
+          assignedSubjectMap.has(String(s.name || '').trim().toLowerCase())
+        );
+        if (matchedConfigured.length > 0) {
+          subjectsToRender = matchedConfigured;
         } else {
-          subjectsToRender = allSystemSubjects;
+          subjectsToRender = assignedSubjectNames.map((name) => ({ name, maxMarks: 100, passMarks: 35 }));
         }
       } else {
-        subjectsToRender = allSystemSubjects;
+        subjectsToRender = assignedSubjectNames.map((name) => ({ name, maxMarks: 100, passMarks: 35 }));
       }
       
       setSubjectOptions(subjectsToRender);
@@ -187,7 +230,7 @@ const TeacherMarks = () => {
     } finally {
       setLoading(false);
     }
-  }, [selectedClass, selectedExam, classOptions, examOptions, allSystemSubjects]);
+  }, [selectedClass, selectedExam, classOptions, examOptions, myAssignments]);
 
   useEffect(() => { loadGrid(); }, [loadGrid]);
 
@@ -321,6 +364,10 @@ const TeacherMarks = () => {
         });
       });
 
+      if (subjectOptions.length === 0) {
+        setError('No subjects assigned to you for this class and section.');
+        return;
+      }
       if (entries.length === 0 && !isSubmit) {
         setSaving(false);
         return;
@@ -352,11 +399,22 @@ const TeacherMarks = () => {
     setError('');
     
     try {
-      await unlockMarksSubmission({
-        className,
-        section,
-        examName: selectedExam,
-      });
+      if (subjectOptions.length > 0) {
+        for (const sub of subjectOptions) {
+          await unlockMarksSubmission({
+            className,
+            section,
+            examName: selectedExam,
+            subjectName: sub.name,
+          });
+        }
+      } else {
+        await unlockMarksSubmission({
+          className,
+          section,
+          examName: selectedExam,
+        });
+      }
       setSubmissionStatus('Draft');
     } catch (err) {
       setError(err.message || 'Unable to unlock marks.');

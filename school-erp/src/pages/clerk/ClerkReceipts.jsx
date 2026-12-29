@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useCallback, useEffect } from 'react';
-import { getFeeReceiptHtml, getFees } from '../../services/api';
+import { getFeeReceiptHtml, getFeeReceiptsAnalytics } from '../../services/api';
 import PageHeader from '../../components/PageHeader';
 import Button from '../../components/Button';
 import { Printer, Download } from 'lucide-react';
@@ -17,20 +17,21 @@ const ClerkReceipts = () => {
     setError('');
 
     try {
-      const feeRecords = await getFees();
-
-      const allReceipts = feeRecords.flatMap((fee) =>
-        (fee.paymentHistory || []).map((payment) => ({
-          id: payment._id,
-          receiptNo: payment.receiptNo || payment._id,
-          studentId: fee.studentId,
-          student: fee.studentName,
-          class: fee.class,
-          amount: payment.amount,
-          date: new Date(payment.date).toISOString().split('T')[0],
-          mode: String(payment.mode || '').toUpperCase(),
-        }))
-      );
+      const analytics = await getFeeReceiptsAnalytics({ academicYear: 'all' });
+      const allReceipts = (analytics?.receipts || []).map((payment) => ({
+        id: payment.id,
+        receiptNo: payment.receiptNo,
+        studentId: payment.studentId,
+        student: payment.student,
+        studentStatus: payment.studentStatus,
+        class: payment.class,
+        amount: payment.amount,
+        date: new Date(payment.date).toISOString().split('T')[0],
+        mode: String(payment.mode || '').toUpperCase(),
+        obligationAcademicYear: payment.obligationAcademicYear || payment.academicYear || '',
+        feeCategory: payment.feeCategory || 'current_year',
+        isReversed: Boolean(payment.isReversed),
+      }));
 
       setReceipts(allReceipts);
     } catch (err) {
@@ -96,7 +97,18 @@ const ClerkReceipts = () => {
             {receipts.map((r) => (
               <tr key={r.id} className="hover:bg-slate-50">
                 <td className="table-cell font-medium text-slate-800">#{r.receiptNo}</td>
-                <td className="table-cell">{r.student}</td>
+                <td className="table-cell">
+                  {r.student}
+                  {r.feeCategory === 'old_dues' && (
+                    <span className="ml-2 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-700 rounded">Old Dues ({r.obligationAcademicYear})</span>
+                  )}
+                  {r.isReversed && (
+                    <span className="ml-2 px-1.5 py-0.5 text-[10px] font-semibold bg-red-100 text-red-700 rounded">Reversed</span>
+                  )}
+                  {r.studentStatus === 'inactive' && (
+                    <span className="ml-2 px-1.5 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-500 rounded">TC / Inactive</span>
+                  )}
+                </td>
                 <td className="table-cell">{r.class}</td>
                 <td className="table-cell font-medium text-emerald-600">{formatCurrency(r.amount)}</td>
                 <td className="table-cell">{r.date}</td>

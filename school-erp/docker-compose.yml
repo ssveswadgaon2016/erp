@@ -1,15 +1,22 @@
 version: '3.8'
 
 services:
-  # MongoDB Database Service
+  # MongoDB Replica Set Service (required for Mongoose transactions)
   mongodb:
     image: mongo:6.0
     container_name: school_erp_db
     restart: always
+    command: ["--replSet", "rs0", "--bind_ip_all"]
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval \"try { rs.status().ok } catch (e) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongodb:27017'}]}).ok }\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     networks:
       - school_erp_net
 
@@ -24,13 +31,14 @@ services:
       - "5000:5000"
     environment:
       - NODE_ENV=production
-      - MONGO_URI=mongodb://mongodb:27017/school_erp
+      - MONGO_URI=${MONGO_URI:-mongodb://mongodb:27017/school_erp?replicaSet=rs0}
       - PORT=5000
-      - JWT_SECRET=production_secret_override_me
-      - CORS_ORIGIN=http://localhost:80
+      - JWT_SECRET=${JWT_SECRET:?Set a strong JWT_SECRET in your environment or .env}
+      - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:80}
       - TRUST_PROXY=true
     depends_on:
-      - mongodb
+      mongodb:
+        condition: service_healthy
     networks:
       - school_erp_net
 

@@ -22,12 +22,17 @@ import AdminAdmissions from './pages/admin/AdminAdmissions';
 import AdminClasses from './pages/admin/AdminClasses';
 import AdminTC from './pages/admin/AdminTC';
 import AdminRTE from './pages/admin/AdminRTE';
+import AdminOldFees from './pages/admin/AdminOldFees';
+import AdminPromotions from './pages/admin/AdminPromotions';
+import AdminExpenses from './pages/admin/AdminExpenses';
 
 /* Clerk Pages */
 import ClerkDashboard from './pages/clerk/ClerkDashboard';
 import ClerkAdmissions from './pages/clerk/ClerkAdmissions';
 import ClerkRecords from './pages/clerk/ClerkRecords';
 import ClerkFees from './pages/clerk/ClerkFees';
+import ClerkOldFees from './pages/clerk/ClerkOldFees';
+import ClerkExpenses from './pages/clerk/ClerkExpenses';
 import ClerkDocuments from './pages/clerk/ClerkDocuments';
 import ClerkReceipts from './pages/clerk/ClerkReceipts';
 
@@ -66,7 +71,10 @@ const App = () => {
             <Route path="fees" element={<AdminFees />} />
             <Route path="special-fees" element={<AdminSpecialFees />} />
             <Route path="pending-fees" element={<AdminPendingFees />} />
+            <Route path="old-fees" element={<AdminOldFees />} />
             <Route path="fee-analytics" element={<AdminFeeAnalytics />} />
+            <Route path="expenses" element={<AdminExpenses />} />
+            <Route path="promotions" element={<AdminPromotions />} />
             <Route path="exams" element={<AdminExams />} />
 
             <Route path="reports" element={<AdminReports />} />
@@ -88,6 +96,8 @@ const App = () => {
             <Route path="admissions" element={<ClerkAdmissions />} />
             <Route path="records" element={<ClerkRecords />} />
             <Route path="fees" element={<ClerkFees />} />
+            <Route path="old-fees" element={<ClerkOldFees />} />
+            <Route path="expenses" element={<ClerkExpenses />} />
             <Route path="documents" element={<ClerkDocuments />} />
             <Route path="receipts" element={<ClerkReceipts />} />
           </Route>

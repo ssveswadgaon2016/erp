@@ -6,6 +6,7 @@ const app = require('./src/app');
 const connectDatabase = require('./config/db');
 const { seedDemoUsers } = require('./src/services/seedDemoUsers.service');
 const { bootstrapProductionAdmin } = require('./src/services/bootstrapAdmin.service');
+const { closePdfBrowser } = require('./src/services/documentService');
 
 
 const PORT = process.env.PORT || 5000;
@@ -25,9 +26,17 @@ const startServer = async () => {
       await bootstrapProductionAdmin();
     }
 
-    app.listen(PORT, '0.0.0.0', () => {
+    const server = app.listen(PORT, '0.0.0.0', () => {
       console.log(`Server is running on port ${PORT}`);
     });
+
+    const shutdown = async () => {
+      await closePdfBrowser();
+      server.close(() => process.exit(0));
+    };
+
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
   } catch (error) {
     console.error('Server startup failed:', error.message);
     process.exit(1);

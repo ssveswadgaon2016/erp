@@ -192,6 +192,57 @@ const studentSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    customFeeOverrides: {
+      type: [
+        {
+          academicYear: { type: String, required: true, trim: true },
+          customFee: { type: Number, default: null, min: 0 },
+          reason: { type: String, trim: true, default: '' },
+          updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+          updatedAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
+    customFeeUpdatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    customFeeUpdatedAt: {
+      type: Date,
+      default: null,
+    },
+    customFeeAuditHistory: {
+      type: [
+        {
+          action: {
+            type: String,
+            enum: ['assigned', 'updated', 'removed'],
+            required: true,
+          },
+          scope: {
+            type: String,
+            enum: ['year', 'legacy_global'],
+            default: 'legacy_global',
+          },
+          academicYear: { type: String, trim: true, default: '' },
+          previousCustomFee: { type: Number, default: null },
+          newCustomFee: { type: Number, default: null },
+          previousReason: { type: String, trim: true, default: '' },
+          newReason: { type: String, trim: true, default: '' },
+          syncedFeeId: { type: mongoose.Schema.Types.ObjectId, ref: 'Fee', default: null },
+          previousFeeTotal: { type: Number, default: null },
+          newFeeTotal: { type: Number, default: null },
+          overpaidCredit: { type: Number, default: 0 },
+          actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+          actorName: { type: String, trim: true, default: '' },
+          actorRole: { type: String, trim: true, default: '' },
+          at: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
   },
   {
     timestamps: true,

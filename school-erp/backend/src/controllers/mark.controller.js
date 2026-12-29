@@ -1,8 +1,149 @@
+const mongoose = require('mongoose');
 const Mark = require('../models/Mark');
 const { Student } = require('../models/Student');
 const SchoolClassModel = require('../models/SchoolClass');
+const Assignment = require('../models/Assignment');
+const Subject = require('../models/Subject');
 const { sendSuccess, sendError } = require('../services/academic.service');
 const { calculateStudentResult, applyGradingScale } = require('../services/result.service');
+
+const isValidObjectId = (value) => mongoose.Types.ObjectId.isValid(String(value || ''));
+
+const attachSession = (query, session) => (session ? query.session(session) : query);
+
+const isUnsupportedTransactionError = (error) => {
+  const msg = String(error?.message || '');
+  return (
+    msg.includes('Transaction numbers are only allowed on a replica set member or mongos') ||
+    msg.includes('Sessions are not supported') ||
+    msg.includes('transactions are not supported')
+  );
+};
+
+const runInMarksTransaction = async (work) => {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await work(session);
+    });
+    return result;
+  } catch (error) {
+    if (isUnsupportedTransactionError(error)) {
+      const topoError = new Error(
+        'MongoDB transactions require a replica set or sharded cluster; cannot save marks safely without transaction support'
+      );
+      topoError.statusCode = 503;
+      throw topoError;
+    }
+    throw error;
+  } finally {
+    await session.endSession();
+  }
+};
+
+const validateSectionForClass = (schoolClass, section) => {
+  const normalizedSection = section === undefined || section === null ? '' : String(section).trim();
+  const classSections = Array.isArray(schoolClass.sections)
+    ? schoolClass.sections.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+  const hasSections = classSections.length > 0;
+
+  if (hasSections) {
+    if (!normalizedSection) {
+      throw Object.assign(
+        new Error(`Section is required for class "${schoolClass.name}"`),
+        { statusCode: 400 }
+      );
+    }
+    if (!classSections.includes(normalizedSection)) {
+      throw Object.assign(
+        new Error(`Section "${normalizedSection}" does not belong to class "${schoolClass.name}"`),
+        { statusCode: 400 }
+      );
+    }
+  } else if (normalizedSection !== '') {
+    throw Object.assign(
+      new Error(`Class "${schoolClass.name}" has no sections; section must be empty`),
+      { statusCode: 400 }
+    );
+  }
+
+  return normalizedSection;
+};
+
+/**
+ * Resolve and enforce strict class, section, and subject-level teacher authorization.
+ * - Single authoritative source: `Assignment` collection (`teacherId`, `classId`, `sections`, `subjectId`).
+ * - Never relies on `User.assignedClasses` or free-text `User.subject`.
+ * - Fails closed when assignment data, sections, or class-scoped subjects are missing or stale.
+ */
+const resolveTeacherMarksScope = async ({ user, schoolClass, section, requestedSubjects = [], session = null }) => {
+  const normalizedSection = validateSectionForClass(schoolClass, section);
+
+  if (!user || user.role !== 'teacher') {
+    return { normalizedSection, allowedSubjectNames: null, allowedSubjectExactNames: null };
+  }
+
+  const myAssignments = await attachSession(
+    Assignment.find({ teacherId: user._id, classId: schoolClass._id }),
+    session
+  ).lean();
+
+  if (!Array.isArray(myAssignments) || myAssignments.length === 0) {
+    console.warn(`[marksAuth] No class assignment teacher=${user._id} class=${schoolClass._id}`);
+    throw Object.assign(new Error('Teacher is not assigned to this class and section'), { statusCode: 403 });
+  }
+
+  const hasSections = Array.isArray(schoolClass.sections) && schoolClass.sections.length > 0;
+  const sectionAssignments = myAssignments.filter((assignment) => {
+    const assignedSections = Array.isArray(assignment.sections)
+      ? assignment.sections.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+
+    if (hasSections) {
+      return assignedSections.includes(normalizedSection);
+    }
+
+    return assignedSections.length === 0;
+  });
+
+  if (sectionAssignments.length === 0) {
+    console.warn(`[marksAuth] Class/section denied teacher=${user._id} class=${schoolClass._id} section=${normalizedSection}`);
+    throw Object.assign(new Error('Teacher is not assigned to this class and section'), { statusCode: 403 });
+  }
+
+  const mySubjectIds = [
+    ...new Set(sectionAssignments.map((a) => String(a.subjectId || '')).filter(isValidObjectId)),
+  ];
+  if (mySubjectIds.length === 0) {
+    throw Object.assign(new Error('Teacher subject assignment is invalid for this class'), { statusCode: 403 });
+  }
+
+  const subjectDocs = await attachSession(
+    Subject.find({ _id: { $in: mySubjectIds }, classId: schoolClass._id }),
+    session
+  ).lean();
+
+  const allowedSubjectExactNames = subjectDocs
+    .map((s) => String(s.name || '').trim())
+    .filter(Boolean);
+  const allowedSubjectNames = new Set(allowedSubjectExactNames.map((n) => n.toLowerCase()));
+
+  if (allowedSubjectNames.size === 0) {
+    console.warn(`[marksAuth] Stale subject assignment teacher=${user._id} class=${schoolClass._id}`);
+    throw Object.assign(new Error('Teacher has no valid subject assignment in this class'), { statusCode: 403 });
+  }
+
+  for (const sName of requestedSubjects) {
+    if (!allowedSubjectNames.has(String(sName || '').trim().toLowerCase())) {
+      console.warn(`[marksAuth] Subject denied teacher=${user._id} class=${schoolClass._id} subject=${sName}`);
+      throw Object.assign(new Error(`Teacher is not assigned to subject "${sName}"`), { statusCode: 403 });
+    }
+  }
+
+  return { normalizedSection, allowedSubjectNames, allowedSubjectExactNames };
+};
 
 
 // ─── getMarks ──────────────────────────────────────────────────────────────
@@ -21,31 +162,64 @@ const getMarks = async (req, res) => {
       throw error;
     }
 
-    const filter = { className, section, examName };
-    if (subjectName) filter.subjectName = subjectName;
-    
+    const { Exam } = require('../models/Exam');
+    const exam = await Exam.findOne({ name: examName }).lean();
+    const schoolClass = await SchoolClassModel.findOne({ name: className }).lean();
+
+    if (!schoolClass && (subjectName || req.user.role === 'teacher')) {
+      throw Object.assign(new Error('Class not found'), { statusCode: 404 });
+    }
+
+    let subject = null;
+    if (subjectName && schoolClass) {
+      subject = await Subject.findOne({ name: subjectName, classId: schoolClass._id }).lean();
+      const classSubjectCount = await Subject.countDocuments({ classId: schoolClass._id });
+      if (classSubjectCount > 0 && !subject) {
+        throw Object.assign(
+          new Error(`Subject "${subjectName}" does not belong to class "${className}"`),
+          { statusCode: 404 }
+        );
+      }
+    }
+
+    let normalizedSection = section;
+    if (schoolClass) {
+      normalizedSection = validateSectionForClass(schoolClass, section);
+    }
+
+    let allowedSubjectNames = null;
+    let allowedSubjectExactNames = null;
+    if (req.user.role === 'teacher') {
+      const scope = await resolveTeacherMarksScope({
+        user: req.user,
+        schoolClass,
+        section: normalizedSection,
+        requestedSubjects: subjectName ? [subjectName] : [],
+      });
+      allowedSubjectNames = scope.allowedSubjectNames;
+      allowedSubjectExactNames = scope.allowedSubjectExactNames;
+    }
+
+    const filter = { className, section: normalizedSection, examName };
+    if (subjectName) {
+      filter.subjectName = subjectName;
+    } else if (req.user.role === 'teacher' && allowedSubjectExactNames) {
+      filter.subjectName = { $in: allowedSubjectExactNames };
+    }
+
     if (req.user.role === 'teacher') {
       filter.teacherId = req.user._id;
     }
 
     const marks = await Mark.find(filter).populate('studentId', 'name').lean();
 
-    const { Exam } = require('../models/Exam');
-    const SchoolClass = require('../models/SchoolClass');
-    const Subject = require('../models/Subject');
-
-    const exam = await Exam.findOne({ name: examName }).lean();
-    const schoolClass = await SchoolClass.findOne({ name: className }).lean();
-    const subject = subjectName ? await Subject.findOne({ name: subjectName }).lean() : null;
-
     let submissionStatus = 'Draft';
-    // If subjectName is omitted, we determine status from the first subject in the exam config
     if (exam && schoolClass) {
       if (subjectName) {
         const submission = exam.subjectSubmissions?.find((s) =>
           String(s.classId) === String(schoolClass._id) &&
-          s.section === section &&
-          (subject ? String(s.subjectId) === String(subject._id) : (s.subjectName || '').toLowerCase() === subjectName.toLowerCase())
+          (s.section || '') === normalizedSection &&
+          (subject ? String(s.subjectId) === String(subject._id) || (s.subjectName || '').toLowerCase() === subjectName.toLowerCase() : (s.subjectName || '').toLowerCase() === subjectName.toLowerCase())
         );
         if (submission) {
           submissionStatus = submission.status;
@@ -53,7 +227,8 @@ const getMarks = async (req, res) => {
       } else {
         const firstSubmission = exam.subjectSubmissions?.find((s) =>
           String(s.classId) === String(schoolClass._id) &&
-          s.section === section
+          (s.section || '') === normalizedSection &&
+          (!allowedSubjectNames || allowedSubjectNames.has(String(s.subjectName || '').toLowerCase()))
         );
         if (firstSubmission) {
           submissionStatus = firstSubmission.status;
@@ -61,7 +236,6 @@ const getMarks = async (req, res) => {
       }
     }
 
-    // ── NEW: Return subject config for this class (teacher reads max/pass marks) ──
     let subjectConfig = null;
     let allSubjectsConfig = [];
     if (exam && schoolClass && exam.classSubjectConfig) {
@@ -69,7 +243,9 @@ const getMarks = async (req, res) => {
         (c) => String(c.classId) === String(schoolClass._id)
       );
       if (classConfig) {
-        allSubjectsConfig = classConfig.subjects || [];
+        allSubjectsConfig = (classConfig.subjects || []).filter(
+          (s) => !allowedSubjectNames || allowedSubjectNames.has(String(s.name || '').toLowerCase())
+        );
         if (subjectName) {
           subjectConfig = allSubjectsConfig.find(
             (s) => s.name.toLowerCase() === subjectName.toLowerCase()
@@ -90,7 +266,9 @@ const getMarks = async (req, res) => {
 const saveMarks = async (req, res) => {
   try {
     const { className, examName, subjectName, entries = [], rollNumbers = {}, isSubmit } = req.body;
-    const section = String(req.body.section || 'A').trim();
+    const rawSection = req.body.section === undefined || req.body.section === null
+      ? ''
+      : String(req.body.section).trim();
 
     if (!className || !examName) {
       const error = new Error('className and examName are required');
@@ -98,209 +276,366 @@ const saveMarks = async (req, res) => {
       throw error;
     }
 
-    const { Exam } = require('../models/Exam');
-    const SchoolClass = require('../models/SchoolClass');
-    const Subject = require('../models/Subject');
-
-    const exam = await Exam.findOne({ name: examName }).lean();
-    if (!exam) throw Object.assign(new Error('Exam not found'), { statusCode: 404 });
-
-    if (['Closed', 'Published'].includes(exam.status)) {
-      throw Object.assign(new Error('Exam is ' + exam.status + ' and cannot be modified'), { statusCode: 400 });
+    if (!Array.isArray(entries)) {
+      throw Object.assign(new Error('entries must be an array'), { statusCode: 400 });
     }
 
-    const schoolClass = await SchoolClass.findOne({ name: className }).lean();
-    if (!schoolClass) throw Object.assign(new Error('Class not found'), { statusCode: 404 });
+    if (rollNumbers !== null && (typeof rollNumbers !== 'object' || Array.isArray(rollNumbers))) {
+      throw Object.assign(new Error('rollNumbers must be an object map'), { statusCode: 400 });
+    }
 
-    const targetStatus = isSubmit ? 'Submitted' : 'Draft';
-    let subjectsToUpdate = [];
+    const rawStudentIds = entries.map((entry) => String(entry?.studentId || '').trim());
+    for (const sid of rawStudentIds) {
+      if (!isValidObjectId(sid)) {
+        throw Object.assign(new Error('Invalid studentId in entries'), { statusCode: 400 });
+      }
+    }
 
-    // Helper to get max marks for a subject
-    const getSubjectConfig = (sName) => {
-      let confMax = exam.maxMarks || 100;
-      if (exam.classSubjectConfig) {
-        const classConfig = exam.classSubjectConfig.find(
-          (c) => String(c.classId) === String(schoolClass._id)
-        );
-        if (classConfig && classConfig.subjects) {
-          const subjectConfig = classConfig.subjects.find(
-            (s) => s.name.toLowerCase() === sName.toLowerCase()
+    const rollEntries = rollNumbers ? Object.entries(rollNumbers) : [];
+    const rollStudentIds = rollEntries.map(([sid]) => String(sid).trim());
+    for (const sid of rollStudentIds) {
+      if (!isValidObjectId(sid)) {
+        throw Object.assign(new Error('Invalid studentId in rollNumbers'), { statusCode: 400 });
+      }
+    }
+
+    const parsedRollUpdates = rollEntries.map(([studentId, rn]) => {
+      let normalizedRoll = null;
+      if (rn !== '' && rn !== null && rn !== undefined) {
+        const parsedRoll = Number(rn);
+        if (Number.isNaN(parsedRoll) || parsedRoll < 1) {
+          throw Object.assign(new Error('Roll number must be a positive number'), { statusCode: 400 });
+        }
+        normalizedRoll = parsedRoll;
+      }
+      return { studentId, normalizedRoll };
+    });
+
+    const entrySubjects = [
+      ...new Set(
+        entries
+          .map((e) => String(subjectName || e?.subjectName || '').trim())
+          .filter(Boolean)
+      ),
+    ];
+    const requestedSubjects = [...new Set(subjectName ? [String(subjectName).trim(), ...entrySubjects] : entrySubjects)];
+
+    const { Exam } = require('../models/Exam');
+
+    await runInMarksTransaction(async (session) => {
+      const exam = await Exam.findOne({ name: examName }).session(session).lean();
+      if (!exam) throw Object.assign(new Error('Exam not found'), { statusCode: 404 });
+
+      if (['Closed', 'Published'].includes(exam.status)) {
+        throw Object.assign(new Error('Exam is ' + exam.status + ' and cannot be modified'), { statusCode: 400 });
+      }
+
+      const schoolClass = await SchoolClassModel.findOne({ name: className }).session(session).lean();
+      if (!schoolClass) throw Object.assign(new Error('Class not found'), { statusCode: 404 });
+
+      const { normalizedSection, allowedSubjectNames } = await resolveTeacherMarksScope({
+        user: req.user,
+        schoolClass,
+        section: rawSection,
+        requestedSubjects,
+        session,
+      });
+
+      const rollOps = parsedRollUpdates.map(({ studentId, normalizedRoll }) => ({
+        updateOne: {
+          filter: { _id: studentId, 'academic.class': className, 'academic.section': normalizedSection },
+          update: { $set: { 'academic.rollNumber': normalizedRoll } },
+        },
+      }));
+
+      const targetStatus = isSubmit ? 'Submitted' : 'Draft';
+      let subjectsToUpdate = [];
+
+      const getSubjectConfig = (sName) => {
+        const confMax = exam.maxMarks || 100;
+        if (exam.classSubjectConfig) {
+          const classConfig = exam.classSubjectConfig.find(
+            (c) => String(c.classId) === String(schoolClass._id)
           );
-          if (subjectConfig) {
-            return subjectConfig;
+          if (classConfig && classConfig.subjects) {
+            const subjectConfig = classConfig.subjects.find(
+              (s) => s.name.toLowerCase() === sName.toLowerCase()
+            );
+            if (subjectConfig) {
+              return subjectConfig;
+            }
           }
         }
-      }
-      return { name: sName, maxMarks: confMax, passMarks: 35 };
-    };
+        return { name: sName, maxMarks: confMax, passMarks: 35 };
+      };
 
-    if (subjectName) {
-      subjectsToUpdate.push(subjectName);
-      const existingSubmission = exam.subjectSubmissions?.find((s) =>
-        String(s.classId) === String(schoolClass._id) &&
-        s.section === section &&
-        (s.subjectName || '').toLowerCase() === subjectName.toLowerCase()
-      );
-      if (existingSubmission && ['Submitted', 'Approved'].includes(existingSubmission.status)) {
-        throw Object.assign(new Error('Marks are already ' + existingSubmission.status + ' and cannot be modified'), { statusCode: 400 });
-      }
-    } else {
-      // Grid mode: update all configured subjects
-      if (exam.classSubjectConfig) {
+      if (subjectName) {
+        subjectsToUpdate.push(String(subjectName).trim());
+      } else if (entrySubjects.length > 0) {
+        subjectsToUpdate = entrySubjects;
+      } else if (exam.classSubjectConfig) {
         const classConfig = exam.classSubjectConfig.find(
           (c) => String(c.classId) === String(schoolClass._id)
         );
         if (classConfig && classConfig.subjects) {
-          subjectsToUpdate = classConfig.subjects.map(s => s.name);
+          subjectsToUpdate = classConfig.subjects
+            .map((s) => s.name)
+            .filter((sName) => !allowedSubjectNames || allowedSubjectNames.has(String(sName).toLowerCase()));
         }
       }
-      // Check if ANY of the subjects are locked
+
+      // Check submission state & ownership inside transaction before updating
       for (const sName of subjectsToUpdate) {
         const existingSubmission = exam.subjectSubmissions?.find((s) =>
           String(s.classId) === String(schoolClass._id) &&
-          s.section === section &&
+          s.section === normalizedSection &&
           (s.subjectName || '').toLowerCase() === sName.toLowerCase()
         );
         if (existingSubmission && ['Submitted', 'Approved'].includes(existingSubmission.status)) {
-          throw Object.assign(new Error('Marks for ' + sName + ' are already ' + existingSubmission.status + ' and cannot be modified'), { statusCode: 400 });
+          throw Object.assign(
+            new Error('Marks for ' + sName + ' are already ' + existingSubmission.status + ' and cannot be modified'),
+            { statusCode: 400 }
+          );
+        }
+        if (req.user.role === 'teacher' && existingSubmission) {
+          if (!existingSubmission.teacherId || String(existingSubmission.teacherId) !== String(req.user._id)) {
+            throw Object.assign(
+              new Error(`You do not have permission to modify another teacher's or unowned submission for ${sName}`),
+              { statusCode: 403 }
+            );
+          }
         }
       }
-    }
 
-    const examGradingScale = exam.gradingScale || [];
-    const applyGradingScale = require('../services/result.service').applyGradingScale;
+      const examGradingScale = exam.gradingScale || [];
+      let bulkOps = [];
 
-    if (entries.length > 0) {
-      const studentIds = [...new Set(entries.map((entry) => entry.studentId))];
-      const students = await Student.find({
-        _id: { $in: studentIds },
-        'academic.class': className,
-        'academic.section': section,
-      }).select('_id').lean();
+      if (entries.length > 0) {
+        const uniqueStudentIds = [...new Set(rawStudentIds)];
+        const students = await Student.find({
+          _id: { $in: uniqueStudentIds },
+          'academic.class': className,
+          'academic.section': normalizedSection,
+        })
+          .select('_id')
+          .session(session)
+          .lean();
 
-      const validStudentIds = new Set(students.map((student) => String(student._id)));
-
-      const bulkOps = entries.map((entry) => {
-        const studentId = String(entry.studentId || '');
-        const entrySubjectName = subjectName || entry.subjectName;
-        
-        if (!entrySubjectName) {
-           throw Object.assign(new Error('subjectName is missing in entry'), { statusCode: 400 });
+        const validStudentIds = new Set(students.map((student) => String(student._id)));
+        if (validStudentIds.size !== uniqueStudentIds.length) {
+          const missingErr = new Error('One or more students do not belong to selected class and section');
+          missingErr.statusCode = req.user.role === 'teacher' ? 403 : 400;
+          throw missingErr;
         }
 
-        const attendanceStatus = entry.attendanceStatus || 'Present';
-        const marks = attendanceStatus === 'Present' ? Number(entry.marks) : 0;
+        if (req.user.role === 'teacher') {
+          const existingMarks = await Mark.find({
+            examName,
+            className,
+            section: normalizedSection,
+            studentId: { $in: uniqueStudentIds },
+            subjectName: { $in: entrySubjects },
+          })
+            .select('teacherId subjectName studentId')
+            .session(session)
+            .lean();
 
-        if (!validStudentIds.has(studentId)) {
-          throw Object.assign(new Error('One or more students do not belong to selected class and section'), { statusCode: 400 });
+          const blockedMark = existingMarks.find(
+            (m) => !m.teacherId || String(m.teacherId) !== String(req.user._id)
+          );
+          if (blockedMark) {
+            const msg = !blockedMark.teacherId
+              ? 'Legacy marks without an assigned teacher cannot be claimed or modified by a teacher'
+              : 'You do not have permission to overwrite another teacher\'s marks';
+            throw Object.assign(new Error(msg), { statusCode: 403 });
+          }
         }
 
-        if (attendanceStatus === 'Present' && (Number.isNaN(marks) || marks < 0)) {
-          throw Object.assign(new Error('Each marks value must be a valid number >= 0 when present'), { statusCode: 400 });
-        }
+        bulkOps = entries.map((entry) => {
+          const studentId = String(entry.studentId || '').trim();
+          const entrySubjectName = String(subjectName || entry.subjectName || '').trim();
 
-        const conf = getSubjectConfig(entrySubjectName);
-        if (attendanceStatus === 'Present' && marks > conf.maxMarks) {
-          throw Object.assign(new Error(`Marks (${marks}) cannot exceed maximum marks (${conf.maxMarks}) for subject "${entrySubjectName}"`), { statusCode: 400 });
-        }
+          if (!entrySubjectName) {
+            throw Object.assign(new Error('subjectName is missing in entry'), { statusCode: 400 });
+          }
 
-        const gradeForMark = (m) => {
-          const pct = conf.maxMarks > 0 ? (m / conf.maxMarks) * 100 : 0;
-          return applyGradingScale(pct, examGradingScale);
-        };
+          const attendanceStatus = entry.attendanceStatus || 'Present';
+          const marks = attendanceStatus === 'Present' ? Number(entry.marks) : 0;
 
-        const updateData = {
-          examName,
-          className,
-          section,
-          subjectName: entrySubjectName,
-          studentId,
-          teacherId: req.user._id,
-          attendanceStatus,
-          grade: attendanceStatus === 'Present' ? gradeForMark(marks) : '-',
-        };
+          if (attendanceStatus === 'Present' && (Number.isNaN(marks) || marks < 0)) {
+            throw Object.assign(new Error('Each marks value must be a valid number >= 0 when present'), { statusCode: 400 });
+          }
 
-        if (attendanceStatus === 'Present') {
-          updateData.marks = marks;
-        }
+          const conf = getSubjectConfig(entrySubjectName);
+          if (attendanceStatus === 'Present' && marks > conf.maxMarks) {
+            throw Object.assign(
+              new Error(`Marks (${marks}) cannot exceed maximum marks (${conf.maxMarks}) for subject "${entrySubjectName}"`),
+              { statusCode: 400 }
+            );
+          }
 
-        return {
-          updateOne: {
-            filter: { examName, className, section, subjectName: entrySubjectName, studentId },
-            update: { $set: updateData },
-            upsert: true,
-          },
-        };
-      });
+          const gradeForMark = (m) => {
+            const pct = conf.maxMarks > 0 ? (m / conf.maxMarks) * 100 : 0;
+            return applyGradingScale(pct, examGradingScale);
+          };
 
-      if (bulkOps.length > 0) {
-        await Mark.bulkWrite(bulkOps);
-      }
-      
-      // NEW: Update Roll Numbers in Student collection
-      if (Object.keys(rollNumbers).length > 0) {
-        const { Student } = require('../models/Student');
-        const rollOps = Object.keys(rollNumbers).map(studentId => {
-          let rn = rollNumbers[studentId];
+          const updateData = {
+            examName,
+            className,
+            section: normalizedSection,
+            subjectName: entrySubjectName,
+            studentId,
+            teacherId: req.user._id,
+            attendanceStatus,
+            grade: attendanceStatus === 'Present' ? gradeForMark(marks) : '-',
+          };
+
+          if (attendanceStatus === 'Present') {
+            updateData.marks = marks;
+          }
+
+          // Teachers may ONLY update marks already owned by themselves (never missing/null teacherId).
+          const filter = {
+            examName,
+            className,
+            section: normalizedSection,
+            subjectName: entrySubjectName,
+            studentId,
+            ...(req.user.role === 'teacher' ? { teacherId: req.user._id } : {}),
+          };
+
           return {
             updateOne: {
-              filter: { _id: studentId },
-              update: { $set: { 'academic.rollNumber': rn === '' || rn === null ? null : Number(rn) } }
-            }
+              filter,
+              update: { $set: updateData },
+              upsert: true,
+            },
           };
         });
-        if (rollOps.length > 0) {
-          await Student.bulkWrite(rollOps);
+      }
+
+      if (rollEntries.length > 0) {
+        const uniqueRollIds = [...new Set(rollStudentIds)];
+        const rollStudents = await Student.find({
+          _id: { $in: uniqueRollIds },
+          'academic.class': className,
+          'academic.section': normalizedSection,
+        })
+          .select('_id')
+          .session(session)
+          .lean();
+
+        if (rollStudents.length !== uniqueRollIds.length) {
+          const rollErr = new Error('One or more students in rollNumbers do not belong to selected class and section');
+          rollErr.statusCode = req.user.role === 'teacher' ? 403 : 400;
+          throw rollErr;
         }
       }
-    }
 
-    // Update subjectSubmissions for all subjects involved
-    for (const sName of subjectsToUpdate) {
-       const existingSubmission = exam.subjectSubmissions?.find((s) =>
-         String(s.classId) === String(schoolClass._id) &&
-         s.section === section &&
-         (s.subjectName || '').toLowerCase() === sName.toLowerCase()
-       );
+      // Perform conditional Exam lock/state check FIRST inside transaction to prevent TOCTOU
+      if (subjectsToUpdate.length > 0) {
+        for (const sName of subjectsToUpdate) {
+          const existingSubmission = exam.subjectSubmissions?.find((s) =>
+            String(s.classId) === String(schoolClass._id) &&
+            s.section === normalizedSection &&
+            (s.subjectName || '').toLowerCase() === sName.toLowerCase()
+          );
 
-       const updatePayload = {
-         'subjectSubmissions.$.status': targetStatus,
-         'subjectSubmissions.$.teacherId': req.user._id,
-       };
-       if (isSubmit) updatePayload['subjectSubmissions.$.submittedAt'] = new Date();
+          const updatePayload = {
+            'subjectSubmissions.$.status': targetStatus,
+            'subjectSubmissions.$.teacherId': req.user._id,
+          };
+          if (isSubmit) updatePayload['subjectSubmissions.$.submittedAt'] = new Date();
 
-       if (existingSubmission) {
-         await Exam.updateOne(
-           {
-             _id: exam._id,
-             subjectSubmissions: {
-               $elemMatch: {
-                 classId: schoolClass._id,
-                 section: section,
-                 subjectName: sName
-               }
-             }
-           },
-           { $set: updatePayload }
-         );
-       } else {
-         await Exam.updateOne(
-           { _id: exam._id },
-           {
-             $push: {
-               subjectSubmissions: {
-                 classId: schoolClass._id,
-                 section: section,
-                 subjectName: sName,
-                 teacherId: req.user._id,
-                 status: targetStatus,
-                 submittedAt: isSubmit ? new Date() : null,
-               }
-             }
-           }
-         );
-       }
-    }
+          if (existingSubmission) {
+            const subMatch = {
+              classId: schoolClass._id,
+              section: normalizedSection,
+              subjectName: sName,
+              status: { $nin: ['Submitted', 'Approved'] },
+              ...(req.user.role === 'teacher' ? { teacherId: req.user._id } : {}),
+            };
+            const examRes = await Exam.updateOne(
+              {
+                _id: exam._id,
+                status: { $nin: ['Closed', 'Published'] },
+                subjectSubmissions: { $elemMatch: subMatch },
+              },
+              { $set: updatePayload },
+              { session }
+            );
+            if (!examRes || examRes.matchedCount === 0) {
+              throw Object.assign(
+                new Error(`Concurrent exam modification conflict for subject "${sName}"`),
+                { statusCode: 409 }
+              );
+            }
+          } else {
+            const examRes = await Exam.updateOne(
+              {
+                _id: exam._id,
+                status: { $nin: ['Closed', 'Published'] },
+                subjectSubmissions: {
+                  $not: {
+                    $elemMatch: { classId: schoolClass._id, section: normalizedSection, subjectName: sName },
+                  },
+                },
+              },
+              {
+                $push: {
+                  subjectSubmissions: {
+                    classId: schoolClass._id,
+                    section: normalizedSection,
+                    subjectName: sName,
+                    teacherId: req.user._id,
+                    status: targetStatus,
+                    submittedAt: isSubmit ? new Date() : null,
+                  },
+                },
+              },
+              { session }
+            );
+            if (!examRes || examRes.matchedCount === 0) {
+              throw Object.assign(
+                new Error(`Concurrent exam submission conflict for subject "${sName}"`),
+                { statusCode: 409 }
+              );
+            }
+          }
+        }
+      } else {
+        // Still assert Exam wasn't concurrently Closed/Published even when no submission entry changed
+        const examGuardRes = await Exam.updateOne(
+          { _id: exam._id, status: { $nin: ['Closed', 'Published'] } },
+          { $set: { updatedAt: new Date() } },
+          { session }
+        );
+        if (!examGuardRes || examGuardRes.matchedCount === 0) {
+          throw Object.assign(
+            new Error('Exam was concurrently closed or published and cannot be modified'),
+            { statusCode: 409 }
+          );
+        }
+      }
+
+      if (bulkOps.length > 0) {
+        try {
+          await Mark.bulkWrite(bulkOps, { session });
+        } catch (writeErr) {
+          if (writeErr && writeErr.code === 11000) {
+            throw Object.assign(
+              new Error('Legacy or another teacher\'s marks cannot be overwritten by a teacher'),
+              { statusCode: 403 }
+            );
+          }
+          throw writeErr;
+        }
+      }
+
+      if (rollOps.length > 0) {
+        await Student.bulkWrite(rollOps, { session });
+      }
+    });
 
     return require('../services/academic.service').sendSuccess(res, 200, 'Marks saved', null);
   } catch (error) {
@@ -311,8 +646,10 @@ const saveMarks = async (req, res) => {
 // ─── unlockSubmission ────────────────────────────────────────────────────────
 const unlockSubmission = async (req, res) => {
   try {
-    const { className, section, examName } = req.body;
-    
+    const { className, section, examName, subjectName } = req.body;
+    const rawSection = section === undefined || section === null ? '' : String(section).trim();
+    const targetSubjectName = subjectName ? String(subjectName).trim() : null;
+
     if (!className || !examName) {
       const error = new Error('className and examName are required');
       error.statusCode = 400;
@@ -320,10 +657,8 @@ const unlockSubmission = async (req, res) => {
     }
 
     const { Exam } = require('../models/Exam');
-    const SchoolClass = require('../models/SchoolClass');
-    
-    const exam = await Exam.findOne({ name: examName });
-    const schoolClass = await SchoolClass.findOne({ name: className }).lean();
+    const exam = await Exam.findOne({ name: examName }).lean();
+    const schoolClass = await SchoolClassModel.findOne({ name: className }).lean();
 
     if (!exam || !schoolClass) {
       const error = new Error('Exam or Class not found');
@@ -331,33 +666,88 @@ const unlockSubmission = async (req, res) => {
       throw error;
     }
 
-    // Verify if the teacher can unlock (only if all their submissions are 'Submitted', not 'Approved')
-    let canUnlock = false;
-    let modified = false;
+    if (['Closed', 'Published'].includes(exam.status)) {
+      throw Object.assign(new Error('Exam is ' + exam.status + ' and cannot be modified'), { statusCode: 400 });
+    }
 
-    if (exam.subjectSubmissions && exam.subjectSubmissions.length > 0) {
-      for (const sub of exam.subjectSubmissions) {
-        if (
-          String(sub.classId) === String(schoolClass._id) &&
-          sub.section === section
-        ) {
-          if (sub.status === 'Approved') {
-             throw Object.assign(new Error('Cannot unlock because marks are already Approved by Admin'), { statusCode: 400 });
-          }
-          if (sub.status === 'Submitted') {
-            sub.status = 'Draft';
-            sub.submittedAt = null;
-            modified = true;
-          }
+    const { normalizedSection, allowedSubjectNames } = await resolveTeacherMarksScope({
+      user: req.user,
+      schoolClass,
+      section: rawSection,
+      requestedSubjects: targetSubjectName ? [targetSubjectName] : [],
+    });
+
+    const classSubmissions = (exam.subjectSubmissions || []).filter(
+      (sub) =>
+        String(sub.classId) === String(schoolClass._id) &&
+        sub.section === normalizedSection &&
+        (!targetSubjectName || String(sub.subjectName || '').toLowerCase() === targetSubjectName.toLowerCase())
+    );
+
+    for (const sub of classSubmissions) {
+      if (sub.status === 'Approved') {
+        throw Object.assign(new Error('Cannot unlock because marks are already Approved by Admin'), { statusCode: 400 });
+      }
+      if (req.user.role === 'teacher' && sub.status === 'Submitted') {
+        const isOwner = sub.teacherId && String(sub.teacherId) === String(req.user._id);
+        const isSubjectAllowed = allowedSubjectNames && allowedSubjectNames.has(String(sub.subjectName || '').toLowerCase());
+        if (!isOwner || !isSubjectAllowed) {
+          throw Object.assign(
+            new Error('You do not have permission to unlock another teacher\'s or unassigned submission'),
+            { statusCode: 403 }
+          );
         }
       }
     }
 
-    if (!modified) {
+    const hasUnlockable = classSubmissions.some(
+      (sub) =>
+        sub.status === 'Submitted' &&
+        (req.user.role !== 'teacher' || (sub.teacherId && String(sub.teacherId) === String(req.user._id)))
+    );
+
+    if (!hasUnlockable) {
       return require('../services/academic.service').sendSuccess(res, 200, 'Nothing to unlock', null);
     }
 
-    await exam.save();
+    const arrayFilterCond = {
+      'sub.classId': schoolClass._id,
+      'sub.section': normalizedSection,
+      'sub.status': 'Submitted',
+      ...(targetSubjectName ? { 'sub.subjectName': targetSubjectName } : {}),
+      ...(req.user.role === 'teacher' ? { 'sub.teacherId': req.user._id } : {}),
+    };
+
+    const elemMatchCond = {
+      classId: schoolClass._id,
+      section: normalizedSection,
+      status: 'Submitted',
+      ...(targetSubjectName ? { subjectName: targetSubjectName } : {}),
+      ...(req.user.role === 'teacher' ? { teacherId: req.user._id } : {}),
+    };
+
+    const updateRes = await Exam.updateOne(
+      {
+        _id: exam._id,
+        status: { $nin: ['Closed', 'Published'] },
+        subjectSubmissions: { $elemMatch: elemMatchCond },
+      },
+      {
+        $set: {
+          'subjectSubmissions.$[sub].status': 'Draft',
+          'subjectSubmissions.$[sub].submittedAt': null,
+        },
+      },
+      { arrayFilters: [arrayFilterCond] }
+    );
+
+    if (!updateRes || updateRes.matchedCount === 0) {
+      throw Object.assign(
+        new Error('Concurrent submission state change; marks could not be unlocked'),
+        { statusCode: 409 }
+      );
+    }
+
     return require('../services/academic.service').sendSuccess(res, 200, 'Marks unlocked successfully', null);
   } catch (error) {
     return require('../services/academic.service').sendError(res, error);
@@ -375,6 +765,12 @@ const getStudentMarks = async (req, res) => {
       throw error;
     }
 
+    if (!isValidObjectId(studentId)) {
+      const error = new Error('Invalid studentId');
+      error.statusCode = 400;
+      throw error;
+    }
+
     const { Exam } = require('../models/Exam');
     const exam = await Exam.findOne({ name: examName }).lean();
     if (!exam) {
@@ -382,10 +778,38 @@ const getStudentMarks = async (req, res) => {
       error.statusCode = 404;
       throw error;
     }
-    const marks = await Mark.find({
+
+    let allowedSubjectExactNames = null;
+    if (req.user?.role === 'teacher') {
+      const student = await Student.findById(studentId).select('academic').lean();
+      if (!student) {
+        throw Object.assign(new Error('Student not found'), { statusCode: 404 });
+      }
+      const schoolClass = await SchoolClassModel.findOne({ name: student.academic?.class }).lean();
+      if (!schoolClass) {
+        throw Object.assign(new Error('Teacher is not assigned to this student\'s class'), { statusCode: 403 });
+      }
+      const scope = await resolveTeacherMarksScope({
+        user: req.user,
+        schoolClass,
+        section: student.academic?.section,
+      });
+      allowedSubjectExactNames = scope.allowedSubjectExactNames;
+    }
+
+    const markFilter = {
       studentId: studentId,
       examName: examName,
-    }).lean();
+    };
+
+    if (req.user?.role === 'teacher') {
+      markFilter.teacherId = req.user._id;
+      if (allowedSubjectExactNames) {
+        markFilter.subjectName = { $in: allowedSubjectExactNames };
+      }
+    }
+
+    const marks = await Mark.find(markFilter).lean();
 
     return sendSuccess(res, 200, 'Student marks fetched', marks);
   } catch (error) {

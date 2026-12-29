@@ -23,16 +23,23 @@ const ClerkRecords = () => {
   const openPrintWindow = (html) => {
     const win = window.open('', '_blank', 'width=900,height=700,menubar=no,toolbar=no,location=no');
     if (!win) { alert('Pop-up blocked. Please allow pop-ups for this site.'); return; }
-    win.document.open();
-    win.document.write(html);
-    win.document.close();
-    win.onload = () => {
+    let triggered = false;
+    const triggerPrint = () => {
+      if (triggered) return;
+      triggered = true;
       setTimeout(() => {
         win.focus();
         win.print();
         setTimeout(() => win.close(), 1500);
-      }, 400);
+      }, 150);
     };
+    win.onload = triggerPrint;
+    win.document.open();
+    win.document.write(html);
+    win.document.close();
+    if (win.document.readyState === 'complete') {
+      triggerPrint();
+    }
   };
 
   const loadClasses = useCallback(async () => {

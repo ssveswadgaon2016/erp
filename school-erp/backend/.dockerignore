@@ -1,0 +1,15 @@
+node_modules
+npm-debug.log*
+.env
+.env.*
+logs
+*.log
+.mongodb-data
+.mongodb-log
+coverage
+tests
+scripts
+*.md
+.DS_Store
+check*.js
+test*.js

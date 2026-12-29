@@ -5,6 +5,23 @@ import DataTable from '../../components/DataTable';
 import { formatCurrency } from '../../utils/helpers';
 import { Search } from 'lucide-react';
 import SelectInput from '../../components/SelectInput';
+import StatusBadge from '../../components/StatusBadge';
+
+const FEE_SOURCE_LABELS = {
+  rte: 'RTE',
+  custom: 'Custom',
+  class_section: 'Class-Section',
+  class_fallback: 'Class Default',
+  unconfigured: 'Unconfigured',
+};
+
+const FEE_STATUS_LABELS = {
+  paid: 'Paid',
+  partial: 'Partial',
+  exempt: 'Exempt',
+  unconfigured: 'Unconfigured',
+  unpaid: 'Pending',
+};
 
 const AdminPendingFees = () => {
   const [data, setData] = useState({
@@ -61,21 +78,43 @@ const AdminPendingFees = () => {
       ) 
     },
     { key: 'className', label: 'Class', render: (val, row) => `${val} ${row.section ? `- ${row.section}` : ''}` },
-    { key: 'totalFee', label: 'Total Fee', render: (val) => formatCurrency(val) },
+    {
+      key: 'totalFee',
+      label: 'Total Fee',
+      render: (val, row) => (
+        <div>
+          <div>{formatCurrency(val)}</div>
+          {row.feeSource && (
+            <div className={`text-[10px] font-medium ${row.feeSource === 'unconfigured' ? 'text-orange-600' : 'text-slate-400'}`}>
+              {FEE_SOURCE_LABELS[row.feeSource] || row.feeSource}
+            </div>
+          )}
+        </div>
+      ),
+    },
     { key: 'collectedFee', label: 'Paid Till Date', render: (val) => formatCurrency(val) },
     { key: 'pendingFee', label: 'Pending Fee', render: (val) => (
         <span className={`font-semibold ${val > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
           {formatCurrency(val)}
         </span>
       ) 
-    }
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      render: (val) => <StatusBadge status={FEE_STATUS_LABELS[val] || 'Pending'} />,
+    },
   ];
 
   return (
     <div className="space-y-6">
       <PageHeader 
         title="Pending Fees Overview" 
-        subtitle="School-wide fee collection and pending dues for all active students" 
+        subtitle={
+          data.academicYear
+            ? `School-wide fee collection and pending dues — Session ${data.academicYear}`
+            : 'School-wide fee collection and pending dues for all active students'
+        }
       />
 
       {error && (

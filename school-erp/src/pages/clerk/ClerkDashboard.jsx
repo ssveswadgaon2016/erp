@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { getDashboardStats, getFees } from '../../services/api';
+import { getDashboardStats } from '../../services/api';
 import StatCard from '../../components/StatCard';
 import { DollarSign, ArrowRight } from 'lucide-react';
 import { formatCurrency } from '../../utils/helpers';
@@ -47,24 +47,12 @@ const ClerkDashboard = () => {
     setError('');
 
     try {
-      const [s, fees] = await Promise.all([
-        getDashboardStats('CLERK'),
-        getFees(),
-      ]);
-
-    const today = new Date().toISOString().split('T')[0];
-
-    const receiptsGenerated = fees.reduce((count, fee) => {
-      const todayPayments = (fee.paymentHistory || []).filter(
-        (payment) => new Date(payment.date).toISOString().split('T')[0] === today
-      );
-      return count + todayPayments.length;
-    }, 0);
+      const s = await getDashboardStats('CLERK');
 
       setStats(s);
       setTodaySummary({
         collection: s.todayCollection || 0,
-        receipts: receiptsGenerated,
+        receipts: s.todayReceiptsCount || 0,
       });
     } catch (err) {
       setError(err.message || 'Unable to load dashboard data.');
