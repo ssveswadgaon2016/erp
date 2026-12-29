@@ -78,7 +78,6 @@ RUN npm ci --only=production
 COPY --from=builder /usr/src/app/src ./src
 COPY --from=builder /usr/src/app/config ./config
 COPY --from=builder /usr/src/app/server.js ./
-COPY --from=builder /usr/src/app/templates ./templates
 
 # Expose port
 EXPOSE 5000

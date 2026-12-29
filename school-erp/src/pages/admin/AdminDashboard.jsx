@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { getDashboardStats, getRecentActivity } from '../../services/api';
 import StatCard from '../../components/StatCard';
 import { Users, GraduationCap, DollarSign, ArrowRight, ClipboardCheck } from 'lucide-react';
+import { formatCurrency } from '../../utils/helpers';
 
 const AdminDashboard = () => {
   const navigate = useNavigate();
@@ -69,6 +70,26 @@ const AdminDashboard = () => {
           color="bg-violet-600"
           trend="up"
           trendValue="Based on classes with attendance marked today"
+        />
+        <StatCard
+          title="Pending Fees"
+          value={formatCurrency(stats?.pendingFees || 0)}
+          icon={DollarSign}
+          color="bg-amber-600"
+          trend="up"
+          trendValue={stats?.academicYear ? `Session ${stats.academicYear}` : 'Current active students'}
+        />
+        <StatCard
+          title="Active Collected Fees"
+          value={formatCurrency(stats?.activeCollectedFees || 0)}
+          icon={ClipboardCheck}
+          color="bg-emerald-600"
+          trend="up"
+          trendValue={
+            stats?.unconfiguredFeeStudents > 0
+              ? `${stats.unconfiguredFeeStudents} unconfigured fee student(s)`
+              : `Of ${formatCurrency(stats?.activeExpectedFees || 0)} expected`
+          }
         />
       </div>
 

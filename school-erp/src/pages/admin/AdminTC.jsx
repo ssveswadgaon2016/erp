@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   getTCStatus,
+  getBulkTCStatuses,
   getTCHtml,
   getDuplicateTCHtml,
   createDuplicateTCRequest,
@@ -26,16 +27,23 @@ const fmtDT = (d) => d ? new Date(d).toLocaleString('en-IN') : '—';
 const openPrintWindow = (html) => {
   const win = window.open('', '_blank', 'width=900,height=700,menubar=no,toolbar=no,location=no');
   if (!win) { alert('Pop-up blocked. Please allow pop-ups for this site.'); return; }
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
-  win.onload = () => {
+  let triggered = false;
+  const triggerPrint = () => {
+    if (triggered) return;
+    triggered = true;
     setTimeout(() => {
       win.focus();
       win.print();
       setTimeout(() => win.close(), 1500);
-    }, 400);
+    }, 150);
   };
+  win.onload = triggerPrint;
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  if (win.document.readyState === 'complete') {
+    triggerPrint();
+  }
 };
 
 /* ─── Status badge ─── */
@@ -187,20 +195,26 @@ export default function AdminTC() {
     } catch { /* silent */ }
   }, []);
 
-  // Load TC statuses on mount (batched, 5 at a time to avoid hammering API)
+  // Load all TC statuses in a single bulk API call
   useEffect(() => {
-    if (!students.length) return;
-    const loadBatch = async () => {
-      for (let i = 0; i < students.length; i += 5) {
-        const batch = students.slice(i, i + 5);
-        await Promise.allSettled(
-          batch.map(s => loadTcStatus(s.studentId, s.id))
-        );
-        await new Promise(r => setTimeout(r, 200));
-      }
+    if (!students.length) {
+      setTcStatuses({});
+      return;
+    }
+
+    let active = true;
+    getBulkTCStatuses()
+      .then((statuses) => {
+        if (active && statuses && typeof statuses === 'object') {
+          setTcStatuses(statuses);
+        }
+      })
+      .catch(() => { /* silent */ });
+
+    return () => {
+      active = false;
     };
-    loadBatch();
-  }, [students, loadTcStatus]);
+  }, [students]);
 
   /* ─── Stats ─── */
   const stats = {
@@ -321,17 +335,17 @@ export default function AdminTC() {
       {/* Stats */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
         {[
-          { label: 'Total Students', value: stats.total, color: 'slate', icon: FileText },
-          { label: 'TC Printed', value: stats.printed, color: 'emerald', icon: CheckCircle2 },
-          { label: 'Not Printed', value: stats.notPrinted, color: 'amber', icon: Clock },
-          { label: 'Duplicates Issued', value: stats.duplicates, color: 'red', icon: AlertTriangle },
-        ].map(({ label, value, color, icon: Icon }) => (
-          <div key={label} className={`rounded-xl border border-${color}-100 bg-${color}-50 p-4`}>
+          { label: 'Total Students', value: stats.total, cardCls: 'border-slate-100 bg-slate-50', iconCls: 'text-slate-600', labelCls: 'text-slate-600', valueCls: 'text-slate-700', icon: FileText },
+          { label: 'TC Printed', value: stats.printed, cardCls: 'border-emerald-100 bg-emerald-50', iconCls: 'text-emerald-600', labelCls: 'text-emerald-600', valueCls: 'text-emerald-700', icon: CheckCircle2 },
+          { label: 'Not Printed', value: stats.notPrinted, cardCls: 'border-amber-100 bg-amber-50', iconCls: 'text-amber-600', labelCls: 'text-amber-600', valueCls: 'text-amber-700', icon: Clock },
+          { label: 'Duplicates Issued', value: stats.duplicates, cardCls: 'border-red-100 bg-red-50', iconCls: 'text-red-600', labelCls: 'text-red-600', valueCls: 'text-red-700', icon: AlertTriangle },
+        ].map(({ label, value, cardCls, iconCls, labelCls, valueCls, icon: Icon }) => (
+          <div key={label} className={`rounded-xl border p-4 ${cardCls}`}>
             <div className="flex items-center gap-2 mb-1">
-              <Icon className={`w-4 h-4 text-${color}-600`} />
-              <p className={`text-xs uppercase tracking-wide text-${color}-600 font-medium`}>{label}</p>
+              <Icon className={`w-4 h-4 ${iconCls}`} />
+              <p className={`text-xs uppercase tracking-wide font-medium ${labelCls}`}>{label}</p>
             </div>
-            <p className={`text-2xl font-bold text-${color}-700`}>{value}</p>
+            <p className={`text-2xl font-bold ${valueCls}`}>{value}</p>
           </div>
         ))}
       </div>
@@ -380,9 +394,9 @@ export default function AdminTC() {
                         {/* Print Original / Duplicate */}
                         <button
                           onClick={() => handlePrintOriginal(s)}
-                          disabled={isPrinting}
+                          disabled={isPrinting || (st ? !st.canPrintOriginal : false)}
                           className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-medium hover:bg-slate-700 disabled:opacity-50 transition-colors"
-                          title="Print Original TC"
+                          title={st && !st.canPrintOriginal ? 'Original TC already printed' : 'Print Original TC'}
                         >
                           {isPrinting ? (
                             <span className="animate-pulse">Generating…</span>
@@ -393,9 +407,9 @@ export default function AdminTC() {
 
                         <button
                           onClick={() => openDupModal(s)}
-                          disabled={st?.canPrintOriginal}
+                          disabled={!st || st.canPrintOriginal}
                           className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-medium hover:bg-amber-700 disabled:opacity-50 transition-colors"
-                          title={st?.canPrintOriginal ? "Print Original TC first" : "Print Duplicate TC"}
+                          title={!st || st.canPrintOriginal ? "Print Original TC first" : "Print Duplicate TC"}
                         >
                           <Printer className="w-3.5 h-3.5" /> Duplicate
                         </button>
@@ -425,7 +439,7 @@ export default function AdminTC() {
                 );
               })}
               {visible.length === 0 && (
-                <tr><td colSpan={6} className="py-12 text-center text-slate-400">No students found.</td></tr>
+                <tr><td colSpan={5} className="py-12 text-center text-slate-400">No students found.</td></tr>
               )}
             </tbody>
           </table>

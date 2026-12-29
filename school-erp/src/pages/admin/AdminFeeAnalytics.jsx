@@ -1,41 +1,60 @@
-import { useState, useCallback, useEffect, useMemo } from 'react';
-import { getFeeReceiptHtml, getFees } from '../../services/api';
+import { useState, useCallback, useEffect } from 'react';
+import { getFeeReceiptHtml, getFeeReceiptsAnalytics } from '../../services/api';
 import PageHeader from '../../components/PageHeader';
 import Button from '../../components/Button';
 import { Printer, Download, TrendingUp, Calendar, CreditCard, Filter } from 'lucide-react';
 import { formatCurrency } from '../../utils/helpers';
 import { exportRowsToPdf } from '../../utils/pdfExport';
 
+const EMPTY_SUMMARY = {
+  todayTotal: 0,
+  weekTotal: 0,
+  monthTotal: 0,
+  allTimeTotal: 0,
+  overallCollected: 0,
+  currentYearCollected: 0,
+  oldFeesCollected: 0,
+  activeCollected: 0,
+  inactiveCollected: 0,
+  receiptCount: 0,
+  todayReceiptCount: 0,
+  reversedCount: 0,
+  reversedTotal: 0,
+};
+
 const AdminFeeAnalytics = () => {
   const [receipts, setReceipts] = useState([]);
+  const [summary, setSummary] = useState(EMPTY_SUMMARY);
   const [loading, setLoading] = useState(true);
   const [downloadingId, setDownloadingId] = useState('');
   const [error, setError] = useState('');
   const [timeFilter, setTimeFilter] = useState('all'); // 'today', 'week', 'month', 'all'
 
-  const loadReceipts = useCallback(async () => {
+  const loadReceipts = useCallback(async (period = 'all') => {
     setLoading(true);
     setError('');
 
     try {
-      const feeRecords = await getFees();
+      const analytics = await getFeeReceiptsAnalytics({ academicYear: 'all', period });
+      const allReceipts = (analytics?.receipts || []).map((payment) => ({
+        id: payment.id,
+        receiptNo: payment.receiptNo,
+        studentId: payment.studentId,
+        student: payment.student,
+        studentStatus: payment.studentStatus,
+        class: payment.class,
+        amount: payment.amount,
+        dateObj: new Date(payment.date),
+        date: new Date(payment.date).toISOString().split('T')[0],
+        mode: String(payment.mode || '').toUpperCase(),
+        obligationAcademicYear: payment.obligationAcademicYear || payment.academicYear || '',
+        collectionAcademicYear: payment.collectionAcademicYear || payment.academicYear || '',
+        feeCategory: payment.feeCategory || 'current_year',
+        status: payment.status || 'successful',
+        isReversed: Boolean(payment.isReversed),
+      }));
 
-      const allReceipts = feeRecords.flatMap((fee) =>
-        (fee.paymentHistory || []).map((payment) => ({
-          id: payment._id,
-          receiptNo: payment.receiptNo || payment._id,
-          studentId: fee.studentId,
-          student: fee.studentName,
-          class: fee.class,
-          amount: payment.amount,
-          dateObj: new Date(payment.date),
-          date: new Date(payment.date).toISOString().split('T')[0],
-          mode: String(payment.mode || '').toUpperCase(),
-        }))
-      );
-
-      // Sort by date descending
-      allReceipts.sort((a, b) => b.dateObj - a.dateObj);
+      setSummary({ ...EMPTY_SUMMARY, ...(analytics?.summary || {}) });
       setReceipts(allReceipts);
     } catch (err) {
       setError(err.message || 'Unable to load receipts.');
@@ -45,57 +64,10 @@ const AdminFeeAnalytics = () => {
   }, []);
 
   useEffect(() => {
-    loadReceipts();
-  }, [loadReceipts]);
+    loadReceipts(timeFilter);
+  }, [loadReceipts, timeFilter]);
 
-  // Derived Statistics
-  const stats = useMemo(() => {
-    const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    
-    // Start of week (Sunday)
-    const startOfWeek = new Date(today);
-    startOfWeek.setDate(today.getDate() - today.getDay());
-    
-    // Start of month
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-
-    let todayTotal = 0;
-    let weekTotal = 0;
-    let monthTotal = 0;
-    let totalAll = 0;
-
-    receipts.forEach(r => {
-      const d = r.dateObj;
-      const amt = Number(r.amount) || 0;
-      totalAll += amt;
-
-      if (d >= today) {
-        todayTotal += amt;
-      }
-      if (d >= startOfWeek) {
-        weekTotal += amt;
-      }
-      if (d >= startOfMonth) {
-        monthTotal += amt;
-      }
-    });
-
-    return { todayTotal, weekTotal, monthTotal, totalAll, startOfWeek, startOfMonth, today };
-  }, [receipts]);
-
-  // Filtered List
-  const filteredReceipts = useMemo(() => {
-    if (timeFilter === 'all') return receipts;
-
-    return receipts.filter(r => {
-      const d = r.dateObj;
-      if (timeFilter === 'today') return d >= stats.today;
-      if (timeFilter === 'week') return d >= stats.startOfWeek;
-      if (timeFilter === 'month') return d >= stats.startOfMonth;
-      return true;
-    });
-  }, [receipts, timeFilter, stats]);
+  const filteredReceipts = receipts;
 
   const handleDownloadReceipt = async (receipt) => {
     setError('');
@@ -120,11 +92,17 @@ const AdminFeeAnalytics = () => {
 
   const handleExport = () => {
     let filterTitle = 'All Time';
-    if (timeFilter === 'today') filterTitle = 'Today';
-    if (timeFilter === 'week') filterTitle = 'This Week';
-    if (timeFilter === 'month') filterTitle = 'This Month';
-
-    const totalExportAmount = filteredReceipts.reduce((sum, r) => sum + r.amount, 0);
+    let totalExportAmount = summary.allTimeTotal;
+    if (timeFilter === 'today') {
+      filterTitle = 'Today';
+      totalExportAmount = summary.todayTotal;
+    } else if (timeFilter === 'week') {
+      filterTitle = 'This Week';
+      totalExportAmount = summary.weekTotal;
+    } else if (timeFilter === 'month') {
+      filterTitle = 'This Month';
+      totalExportAmount = summary.monthTotal;
+    }
 
     exportRowsToPdf({
       title: `Fee Analytics Report - ${filterTitle}`,
@@ -173,7 +151,7 @@ const AdminFeeAnalytics = () => {
             </div>
             <p className="text-sm font-medium text-slate-500">Today's Collection</p>
           </div>
-          <p className="text-2xl font-bold text-slate-800">{formatCurrency(stats.todayTotal)}</p>
+          <p className="text-2xl font-bold text-slate-800">{formatCurrency(summary.todayTotal)}</p>
         </div>
         
         <div className="card p-5">
@@ -183,7 +161,7 @@ const AdminFeeAnalytics = () => {
             </div>
             <p className="text-sm font-medium text-slate-500">This Week's Collection</p>
           </div>
-          <p className="text-2xl font-bold text-slate-800">{formatCurrency(stats.weekTotal)}</p>
+          <p className="text-2xl font-bold text-slate-800">{formatCurrency(summary.weekTotal)}</p>
         </div>
         
         <div className="card p-5">
@@ -193,7 +171,7 @@ const AdminFeeAnalytics = () => {
             </div>
             <p className="text-sm font-medium text-slate-500">This Month's Collection</p>
           </div>
-          <p className="text-2xl font-bold text-slate-800">{formatCurrency(stats.monthTotal)}</p>
+          <p className="text-2xl font-bold text-slate-800">{formatCurrency(summary.monthTotal)}</p>
         </div>
 
         <div className="card p-5">
@@ -203,7 +181,10 @@ const AdminFeeAnalytics = () => {
             </div>
             <p className="text-sm font-medium text-slate-500">All-Time Collection</p>
           </div>
-          <p className="text-2xl font-bold text-slate-800">{formatCurrency(stats.totalAll)}</p>
+          <p className="text-2xl font-bold text-slate-800">{formatCurrency(summary.allTimeTotal)}</p>
+          <p className="text-[11px] text-slate-500 mt-1">
+            Current: {formatCurrency(summary.currentYearCollected)} · Old: {formatCurrency(summary.oldFeesCollected)}
+          </p>
         </div>
       </div>
 
@@ -255,7 +236,18 @@ const AdminFeeAnalytics = () => {
               {filteredReceipts.map((r) => (
                 <tr key={r.id} className="hover:bg-slate-50 transition-colors">
                   <td className="table-cell font-medium text-slate-800">#{r.receiptNo}</td>
-                  <td className="table-cell">{r.student}</td>
+                  <td className="table-cell">
+                    {r.student}
+                    {r.feeCategory === 'old_dues' && (
+                      <span className="ml-2 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-700 rounded">Old Dues ({r.obligationAcademicYear})</span>
+                    )}
+                    {r.isReversed && (
+                      <span className="ml-2 px-1.5 py-0.5 text-[10px] font-semibold bg-red-100 text-red-700 rounded">Reversed</span>
+                    )}
+                    {r.studentStatus === 'inactive' && (
+                      <span className="ml-2 px-1.5 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-500 rounded">TC / Inactive</span>
+                    )}
+                  </td>
                   <td className="table-cell">{r.class}</td>
                   <td className="table-cell font-medium text-emerald-600">{formatCurrency(r.amount)}</td>
                   <td className="table-cell">{r.dateObj.toLocaleDateString()}</td>

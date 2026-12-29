@@ -31,9 +31,20 @@ const toDateString = (value) => {
   return new Date(value).toISOString().split('T')[0];
 };
 
+export const mapFeeStatus = (status) => {
+  if (status === 'paid') return 'Paid';
+  if (status === 'partial') return 'Partial';
+  if (status === 'exempt') return 'Exempt';
+  if (status === 'unconfigured') return 'Unconfigured';
+  if (status === 'unpaid' || status === 'pending') return 'Pending';
+  return null;
+};
+
 const mapStudent = (student) => {
   const className = student?.academic?.class || '';
   const section = student?.academic?.section || '';
+  const rawFeeStatus = student?.feeStatus ?? student?.feeSummary?.status ?? null;
+  const feeStatus = rawFeeStatus ? mapFeeStatus(String(rawFeeStatus).trim().toLowerCase()) : null;
 
   return {
     id: student?._id,
@@ -43,21 +54,16 @@ const mapStudent = (student) => {
     name: student?.name || '-',
     surname: student?.surname || '',
     rollNumber: student?.academic?.rollNumber || null,
+    className,
+    section,
     class: section ? `${className}-${section}` : className,
     gender: student?.gender ? `${student.gender[0].toUpperCase()}${student.gender.slice(1)}` : '-',
     phone: student?.contact || '-',
     status: student?.status ? `${student.status[0].toUpperCase()}${student.status.slice(1)}` : 'Active',
     admissionDate: toDateString(student?.academic?.admissionDate),
-    feeStatus: 'Pending',
+    feeStatus,
     raw: student,
   };
-};
-
-
-const mapFeeStatus = (status) => {
-  if (status === 'paid') return 'Paid';
-  if (status === 'partial') return 'Partial';
-  return 'Pending';
 };
 
 const mapFeeRecord = (feeDetails) => {
@@ -70,10 +76,27 @@ const mapFeeRecord = (feeDetails) => {
   const section = student?.academic?.section || '';
 
   return {
-    id: fee?._id,
+    id: fee?._id || student?._id,
+    isVirtual: Boolean(fee?.isVirtual),
+    hasFeeDocument: fee?.hasFeeDocument !== undefined ? Boolean(fee.hasFeeDocument) : Boolean(fee?._id),
     studentId: student?._id,
     studentName: student?.surname ? `${student.name} ${student.surname}` : (student?.name || '-'),
+    studentStatus: student?.status || 'active',
+    className,
+    section,
     class: section ? `${className}-${section}` : className,
+    academicYear: fee?.academicYear || '',
+    obligationAcademicYear: fee?.obligationAcademicYear || fee?.academicYear || '',
+    feeCategory: fee?.feeCategory || 'current_year',
+    feeSource: fee?.feeSource || '',
+    matchedPattern: fee?.matchedPattern || null,
+    baseFee: fee?.baseFee ?? (fee?.totalAmount || 0),
+    discountTotal: fee?.discountTotal || 0,
+    lateFeeTotal: fee?.lateFeeTotal || 0,
+    overpaidAmount: fee?.overpaidAmount || 0,
+    overpaidCredit: fee?.overpaidCredit ?? (fee?.overpaidAmount || 0),
+    adjustments: fee?.adjustments || null,
+    storedFeeDrift: fee?.storedFeeDrift || null,
     amount: fee?.totalAmount || 0,
     paid: fee?.paidAmount || 0,
     due: fee?.dueAmount || 0,
@@ -280,6 +303,7 @@ export const getAllStaff = async (params = {}) => {
 export const createStaff = async (payload) => {
   try {
     const response = await apiClient.post('/api/staff', payload);
+    invalidateCache('staff:');
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to create staff member.'));
@@ -289,6 +313,7 @@ export const createStaff = async (payload) => {
 export const updateStaffById = async (id, payload) => {
   try {
     const response = await apiClient.put(`/api/staff/${id}`, payload);
+    invalidateCache('staff:');
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to update staff member.'));
@@ -298,6 +323,7 @@ export const updateStaffById = async (id, payload) => {
 export const deleteStaffById = async (id) => {
   try {
     const response = await apiClient.delete(`/api/staff/${id}`);
+    invalidateCache('staff:');
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to deactivate staff member.'));
@@ -429,16 +455,21 @@ export const getSubjects = async (classId) => {
 export const createSubject = async (payload) => {
   try {
     const response = await apiClient.post('/api/subjects', payload);
+    invalidateCache('subjects:');
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to create subject.'));
   }
 };
 
-export const getAssignments = async () => {
+export const getAssignments = async (teacherId) => {
+  const cacheKey = teacherId ? `assignments:${teacherId}` : 'assignments:all';
+
   try {
-    return await withShortCache('assignments:all', 12000, async () => {
-      const response = await apiClient.get('/api/assignments');
+    return await withShortCache(cacheKey, 12000, async () => {
+      const response = await apiClient.get('/api/assignments', {
+        params: teacherId ? { teacherId } : undefined,
+      });
       return unwrapResponse(response) || [];
     });
   } catch (error) {
@@ -446,12 +477,47 @@ export const getAssignments = async () => {
   }
 };
 
+export const getMyTeacherAssignments = async () => {
+  try {
+    return await withShortCache('assignments:me', 12000, async () => {
+      const response = await apiClient.get('/api/assignments/teacher');
+      return unwrapResponse(response) || [];
+    });
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch your assignments.'));
+  }
+};
+
 export const createAssignment = async (payload) => {
   try {
     const response = await apiClient.post('/api/assignments', payload);
+    invalidateCache('assignments:');
+    invalidateCache('staff:');
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to create assignment.'));
+  }
+};
+
+export const updateAssignmentById = async (id, payload) => {
+  try {
+    const response = await apiClient.put(`/api/assignments/${id}`, payload);
+    invalidateCache('assignments:');
+    invalidateCache('staff:');
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to update assignment.'));
+  }
+};
+
+export const deleteAssignmentById = async (id) => {
+  try {
+    const response = await apiClient.delete(`/api/assignments/${id}`);
+    invalidateCache('assignments:');
+    invalidateCache('staff:');
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to revoke assignment.'));
   }
 };
 
@@ -531,12 +597,30 @@ export const getFees = async () => {
   }
 };
 
-export const getPendingFeesOverview = async () => {
+export const getPendingFeesOverview = async (params = {}) => {
   try {
-    const response = await apiClient.get('/api/fees/pending-overview');
+    const response = await apiClient.get('/api/fees/pending-overview', { params });
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to fetch pending fees overview.'));
+  }
+};
+
+export const getFeeReceiptsAnalytics = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/fees/analytics', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch receipts and analytics.'));
+  }
+};
+
+export const previewFeeStructureImpact = async (payload) => {
+  try {
+    const response = await apiClient.post('/api/fees/impact-preview', payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to preview fee impact.'));
   }
 };
 
@@ -552,7 +636,14 @@ const ensureFeeStructure = async (studentId, totalAmount) => {
   }
 };
 
-export const recordPayment = async ({ studentId, amount, paid, mode = 'cash', breakdown = {} }) => {
+export const recordPayment = async ({
+  studentId,
+  amount,
+  paid,
+  mode = 'cash',
+  breakdown = {},
+  idempotencyKey = '',
+}) => {
   try {
     if (!studentId) {
       throw new Error('Student ID is required.');
@@ -561,17 +652,27 @@ export const recordPayment = async ({ studentId, amount, paid, mode = 'cash', br
     const totalAmount = Number(amount || paid || 0);
     const paidAmount = Number(paid || 0);
 
-    await ensureFeeStructure(studentId, totalAmount);
-
     if (paidAmount > 0) {
-      await apiClient.post('/api/payments', {
-        studentId: studentId,
-        amount: paidAmount,
-        mode,
-        breakdown,
-      });
+      const config = idempotencyKey
+        ? { headers: { 'Idempotency-Key': idempotencyKey } }
+        : undefined;
+      const response = await apiClient.post(
+        '/api/payments',
+        {
+          studentId,
+          amount: paidAmount,
+          mode,
+          breakdown,
+          totalAmount,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        },
+        config
+      );
+
+      return mapFeeRecord(unwrapResponse(response));
     }
 
+    await ensureFeeStructure(studentId, totalAmount);
     const feeResponse = await apiClient.get(`/api/fees/${studentId}`);
     return mapFeeRecord(unwrapResponse(feeResponse));
   } catch (error) {
@@ -588,12 +689,241 @@ export const getExpenses = async (params = {}) => {
   }
 };
 
-export const createExpense = async (payload) => {
+export const createExpense = async (payload, idempotencyKey = '') => {
   try {
-    const response = await apiClient.post('/api/expenses', payload);
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
+    const response = await apiClient.post('/api/expenses', payload, { headers });
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to create expense.'));
+  }
+};
+
+export const getExpenseById = async (id) => {
+  try {
+    const response = await apiClient.get(`/api/expenses/${id}`);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch expense details.'));
+  }
+};
+
+export const updateExpenseById = async (id, payload) => {
+  try {
+    const response = await apiClient.put(`/api/expenses/${id}`, payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to correct expense.'));
+  }
+};
+
+export const reverseExpenseById = async (id, reason) => {
+  try {
+    const response = await apiClient.post(`/api/expenses/${id}/reverse`, { reason });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to reverse expense.'));
+  }
+};
+
+export const getExpenseAttachment = async (expenseId, attachmentId) => {
+  try {
+    const response = await apiClient.get(`/api/expenses/${expenseId}/attachments/${attachmentId}`);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch bill attachment.'));
+  }
+};
+
+export const addExpenseAttachment = async (expenseId, attachment) => {
+  try {
+    const response = await apiClient.post(`/api/expenses/${expenseId}/attachments`, attachment);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to upload attachment.'));
+  }
+};
+
+export const getExpenseCategories = async () => {
+  try {
+    const response = await apiClient.get('/api/expenses/categories');
+    return unwrapResponse(response) || [];
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch expense categories.'));
+  }
+};
+
+export const createExpenseCategory = async (payload) => {
+  try {
+    const response = await apiClient.post('/api/expenses/categories', payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to create expense category.'));
+  }
+};
+
+export const updateExpenseCategory = async (id, payload) => {
+  try {
+    const response = await apiClient.patch(`/api/expenses/categories/${id}`, payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to update expense category.'));
+  }
+};
+
+export const getFinancialAccounts = async () => {
+  try {
+    const response = await apiClient.get('/api/expenses/accounts');
+    return unwrapResponse(response) || [];
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch financial accounts.'));
+  }
+};
+
+export const createFinancialAccount = async (payload) => {
+  try {
+    const response = await apiClient.post('/api/expenses/accounts', payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to create financial account.'));
+  }
+};
+
+export const updateFinancialAccount = async (id, payload) => {
+  try {
+    const response = await apiClient.patch(`/api/expenses/accounts/${id}`, payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to update financial account.'));
+  }
+};
+
+export const getFinancialAccountLedger = async (id) => {
+  try {
+    const response = await apiClient.get(`/api/expenses/accounts/${id}/ledger`);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch account ledger.'));
+  }
+};
+
+export const getExpenseAnalytics = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/expenses/analytics', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch expense analytics.'));
+  }
+};
+
+export const getCashflowDashboard = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/expenses/dashboard', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch cashflow dashboard.'));
+  }
+};
+
+export const getCashflowTransactions = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/expenses/transactions', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch transaction history.'));
+  }
+};
+
+export const getExpenseCredits = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/expenses/credits', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch money received records.'));
+  }
+};
+
+export const createExpenseCredit = async (payload, idempotencyKey = '') => {
+  try {
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
+    const response = await apiClient.post('/api/expenses/credits', payload, { headers });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to record money received.'));
+  }
+};
+
+export const getCreditAttachment = async (creditId, attachmentId) => {
+  try {
+    const response = await apiClient.get(`/api/expenses/credits/${creditId}/attachments/${attachmentId}`);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch credit attachment.'));
+  }
+};
+
+export const reverseExpenseCredit = async (creditId, reason) => {
+  try {
+    const response = await apiClient.post(`/api/expenses/credits/${creditId}/reverse`, { reason });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to reverse credit record.'));
+  }
+};
+
+export const getLoanRepayments = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/expenses/repayments', { params });
+    return unwrapResponse(response) || [];
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch loan repayments.'));
+  }
+};
+
+export const createLoanRepayment = async (payload, idempotencyKey = '') => {
+  try {
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
+    const response = await apiClient.post('/api/expenses/repayments', payload, { headers });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to record loan repayment.'));
+  }
+};
+
+export const reverseLoanRepayment = async (repaymentId, reason) => {
+  try {
+    const response = await apiClient.post(`/api/expenses/repayments/${repaymentId}/reverse`, { reason });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to reverse loan repayment.'));
+  }
+};
+
+export const getAccountTransfers = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/expenses/transfers', { params });
+    return unwrapResponse(response) || [];
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch account transfers.'));
+  }
+};
+
+export const createAccountTransfer = async (payload, idempotencyKey = '') => {
+  try {
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
+    const response = await apiClient.post('/api/expenses/transfers', payload, { headers });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to complete account transfer.'));
+  }
+};
+
+export const reverseAccountTransfer = async (transferId, reason) => {
+  try {
+    const response = await apiClient.post(`/api/expenses/transfers/${transferId}/reverse`, { reason });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to reverse account transfer.'));
   }
 };
 
@@ -627,6 +957,19 @@ export const getTCStatus = async (studentId) => {
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to fetch TC status.'));
+  }
+};
+
+// Get bulk TC statuses in a single request
+export const getBulkTCStatuses = async (studentIds = []) => {
+  try {
+    const params = Array.isArray(studentIds) && studentIds.length > 0
+      ? { studentIds: studentIds.join(',') }
+      : undefined;
+    const response = await apiClient.get('/api/documents/tc-status', { params });
+    return unwrapResponse(response) || {};
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch TC statuses.'));
   }
 };
 
@@ -735,13 +1078,22 @@ const mapDuplicateTCRequest = (request) => ({
   createdAt: toDateString(request?.createdAt),
 });
 
-export const getDocumentRecords = async () => {
+export const getDocumentRecords = async (params = {}) => {
   try {
-    const response = await apiClient.get('/api/documents');
+    const response = await apiClient.get('/api/documents', { params });
     const data = unwrapResponse(response) || [];
     return data.map(mapDocumentRecord);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to fetch document records.'));
+  }
+};
+
+export const getDocumentFile = async (id) => {
+  try {
+    const response = await apiClient.get(`/api/documents/${id}/file`);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to download document file.'));
   }
 };
 
@@ -1047,13 +1399,15 @@ export const saveMarksBulk = async ({ className, section, examName, subjectName,
   }
 };
 
-export const unlockMarksSubmission = async ({ className, section, examName }) => {
+export const unlockMarksSubmission = async ({ className, section, examName, subjectName }) => {
   try {
-    const response = await apiClient.put('/api/marks/unlock', {
+    const payload = {
       className,
       section,
       examName,
-    });
+      ...(subjectName ? { subjectName } : {}),
+    };
+    const response = await apiClient.put('/api/marks/unlock', payload);
 
     return unwrapResponse(response);
   } catch (error) {
@@ -1117,18 +1471,18 @@ export const updateSchoolSettings = async (payload) => {
   }
 };
 
-export const getClassFees = async () => {
+export const getClassFees = async (params = {}) => {
   try {
-    const response = await apiClient.get('/api/class-fees');
+    const response = await apiClient.get('/api/class-fees', { params });
     return unwrapResponse(response) || [];
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to fetch class fee list.'));
   }
 };
 
-export const getClassFeeByPattern = async (classPattern) => {
+export const getClassFeeByPattern = async (classPattern, params = {}) => {
   try {
-    const response = await apiClient.get(`/api/class-fees/${classPattern}`);
+    const response = await apiClient.get(`/api/class-fees/${classPattern}`, { params });
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to fetch class fee structure.'));
@@ -1140,7 +1494,10 @@ export const saveClassFee = async (payload) => {
     const response = await apiClient.post('/api/class-fees', payload);
     return unwrapResponse(response);
   } catch (error) {
-    throw new Error(getErrorMessage(error, 'Unable to save class fee structure.'));
+    const err = new Error(getErrorMessage(error, 'Unable to save class fee structure.'));
+    err.status = error?.response?.status;
+    err.data = error?.response?.data?.data || null;
+    throw err;
   }
 };
 
@@ -1150,6 +1507,15 @@ export const deleteClassFee = async (id) => {
     return unwrapResponse(response);
   } catch (error) {
     throw new Error(getErrorMessage(error, 'Unable to delete class fee structure.'));
+  }
+};
+
+export const reversePayment = async (paymentId, reason) => {
+  try {
+    const response = await apiClient.post(`/api/payments/${paymentId}/reverse`, { reason });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to reverse payment.'));
   }
 };
 
@@ -1199,5 +1565,116 @@ export const getExamSubjectConfig = async (examId, classId) => {
     return entry ? entry.subjects : [];
   } catch {
     return [];
+  }
+};
+
+/* ============================================================
+   OLD FEES COLLECTION APIs
+   ============================================================ */
+
+export const getOldFees = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/old-fees', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch old fees.'));
+  }
+};
+
+export const searchOldFeeStudents = async (search = '') => {
+  try {
+    const response = await apiClient.get('/api/old-fees/students', { params: { search } });
+    return unwrapResponse(response) || [];
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to search students.'));
+  }
+};
+
+export const assignOldFee = async (payload) => {
+  try {
+    const response = await apiClient.post('/api/old-fees/assign', payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to assign old fee.'));
+  }
+};
+
+export const adjustOldFee = async (feeId, payload) => {
+  try {
+    const response = await apiClient.patch(`/api/old-fees/${feeId}`, payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to adjust old fee.'));
+  }
+};
+
+export const collectOldFeePayment = async (feeId, payload, idempotencyKey = '') => {
+  try {
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
+    const response = await apiClient.post(`/api/old-fees/${feeId}/collect`, payload, { headers });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to record old fee payment.'));
+  }
+};
+
+export const getOldFeesReportSummary = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/old-fees/reports/summary', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch old fees report summary.'));
+  }
+};
+
+/* ============================================================
+   STUDENT PROMOTION & SECTION ASSIGNMENT APIs
+   ============================================================ */
+
+export const getPromotionCandidates = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/promotions/candidates', { params });
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch promotion candidates.'));
+  }
+};
+
+export const previewPromotions = async (payload) => {
+  try {
+    const response = await apiClient.post('/api/promotions/preview', payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to preview promotions.'));
+  }
+};
+
+export const commitPromotions = async (payload) => {
+  try {
+    const response = await apiClient.post('/api/promotions/commit', payload);
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to commit promotions.'));
+  }
+};
+
+export const getPromotionHistory = async (params = {}) => {
+  try {
+    const response = await apiClient.get('/api/promotions/history', { params });
+    return unwrapResponse(response) || [];
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch promotion history.'));
+  }
+};
+
+export const correctPromotionEntry = async (batchId, studentId, payload) => {
+  try {
+    const response = await apiClient.post(
+      `/api/promotions/${batchId}/entries/${studentId}/correct`,
+      payload
+    );
+    return unwrapResponse(response);
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to correct promotion entry.'));
   }
 };

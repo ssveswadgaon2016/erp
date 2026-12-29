@@ -11,7 +11,7 @@ const subjectSubmissionSchema = new mongoose.Schema({
   },
   section: {
     type: String,
-    required: true,
+    default: '',
   },
   subjectId: {
     type: mongoose.Schema.Types.ObjectId,

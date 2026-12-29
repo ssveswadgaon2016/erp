@@ -10,6 +10,10 @@ const Assignment = require('../models/Assignment');
 const { Homework } = require('../models/Homework');
 const Mark = require('../models/Mark');
 const { sendSuccess, sendError } = require('../services/academic.service');
+const {
+  calculateSchoolFeeSnapshot,
+  isSuccessfulPayment,
+} = require('../services/feeCalculation.service');
 
 const toStartOfDay = (date) => {
   const d = new Date(date);
@@ -110,101 +114,109 @@ const getTodayPresentTeachers = async (startOfDay, endOfDay) => {
 
 const getDashboardStats = async (req, res) => {
   try {
-    const role = String(req.query.role || req.user.role || '').toUpperCase();
+    const role = String(req.user?.role || '').trim().toUpperCase();
     const today = new Date();
     const startOfDay = toStartOfDay(today);
     const endOfDay = toEndOfDay(today);
 
-    const [
-      totalStudents,
-      totalTeachers,
-      attendancePercent,
-      pendingFeesData,
-      recentNoticeCount,
-      todayAdmissions,
-      todayCollectionData,
-      pendingDocuments,
-      teacherAssignments,
-      todayAttendanceRecords,
-      todayAttendanceSummary,
-      presentTeachersToday,
-      activeHomework,
-    ] = await Promise.all([
-      Student.countDocuments({ status: 'active' }),
-      User.countDocuments({ role: 'teacher', status: 'active' }),
-      getAttendancePercent(),
-      Fee.aggregate([
-        { $match: { status: { $in: ['unpaid', 'partial'] } } },
-        { $group: { _id: null, total: { $sum: '$dueAmount' } } },
-      ]),
-      Notice.countDocuments({
-        status: 'Published',
-        createdAt: {
-          $gte: new Date(today.getFullYear(), today.getMonth(), 1),
-        },
-      }),
-      Student.countDocuments({ createdAt: { $gte: startOfDay, $lte: endOfDay } }),
-      Payment.aggregate([
-        { $match: { date: { $gte: startOfDay, $lte: endOfDay } } },
-        { $group: { _id: null, total: { $sum: '$amount' } } },
-      ]),
-      Student.countDocuments({
-        $or: [
-          { documents: { $exists: false } },
-          { documents: { $size: 0 } },
-        ],
-      }),
-      (req.user.assignedClasses ? req.user.assignedClasses.length : 0),
-      (async () => {
-        if (req.user.role === 'teacher') {
-          const assigned = req.user.assignedClasses || [];
-          const SchoolClass = require('../models/SchoolClass');
-          const allClasses = await SchoolClass.find().lean();
-          const validClassIds = allClasses.filter(c => {
-             const exactMatch = assigned.includes(c.name);
-             const sectionMatch = c.sections && c.sections.some(sec => assigned.includes(`${c.name}-${sec}`));
-             return exactMatch || sectionMatch;
-          }).map(c => c._id);
-          
-          return Attendance.countDocuments({
-            date: { $gte: startOfDay, $lte: endOfDay },
-            classId: { $in: validClassIds }
-          });
-        }
-        return Attendance.countDocuments({ date: { $gte: startOfDay, $lte: endOfDay } });
-      })(),
-      getTodayAttendanceTotals(startOfDay, endOfDay),
-      getTodayPresentTeachers(startOfDay, endOfDay),
-      Homework.countDocuments({ teacherId: req.user._id, status: 'Active' }),
-    ]);
+    if (role === 'ADMIN') {
+      const [
+        totalStudents,
+        totalTeachers,
+        attendancePercent,
+        feeSnapshot,
+        todayAttendanceSummary,
+        presentTeachersToday,
+      ] = await Promise.all([
+        Student.countDocuments({ status: 'active' }),
+        User.countDocuments({ role: 'teacher', status: 'active' }),
+        getAttendancePercent(),
+        calculateSchoolFeeSnapshot({ status: 'active', includePaymentHistory: false }),
+        getTodayAttendanceTotals(startOfDay, endOfDay),
+        getTodayPresentTeachers(startOfDay, endOfDay),
+      ]);
 
-    const pendingFees = pendingFeesData[0]?.total || 0;
-    const todayCollection = todayCollectionData[0]?.total || 0;
-
-    const statsByRole = {
-      ADMIN: {
+      return sendSuccess(res, 200, 'Dashboard stats fetched', {
         totalStudents,
         presentStudents: todayAttendanceSummary.presentStudents,
         todayMarkedStudents: todayAttendanceSummary.totalMarked,
         totalTeachers,
         presentTeachersToday,
         attendancePercent,
-        pendingFees,
-      },
-      CLERK: {
+        academicYear: feeSnapshot.academicYear,
+        pendingFees: feeSnapshot.schoolTotals.pendingFees,
+        activeExpectedFees: feeSnapshot.schoolTotals.totalFees,
+        activeCollectedFees: feeSnapshot.schoolTotals.collectedFees,
+        unconfiguredFeeStudents: feeSnapshot.schoolTotals.unconfiguredCount,
+      });
+    }
+
+    if (role === 'CLERK') {
+      const [todayAdmissions, todayPayments, pendingDocuments] = await Promise.all([
+        Student.countDocuments({ createdAt: { $gte: startOfDay, $lte: endOfDay } }),
+        Payment.find({ date: { $gte: startOfDay, $lte: endOfDay } })
+          .select('amount status feeCategory')
+          .lean(),
+        Student.countDocuments({
+          $or: [
+            { documents: { $exists: false } },
+            { documents: { $size: 0 } },
+          ],
+        }),
+      ]);
+
+      const successfulToday = todayPayments.filter(isSuccessfulPayment);
+      let todayCurrentYearCollection = 0;
+      let todayOldFeesCollection = 0;
+      for (const p of successfulToday) {
+        const amt = Number(p.amount) || 0;
+        const cat = String(p.feeCategory || 'current_year').trim().toLowerCase();
+        if (cat === 'old_dues') todayOldFeesCollection += amt;
+        else todayCurrentYearCollection += amt;
+      }
+      const todayCollection = todayCurrentYearCollection + todayOldFeesCollection;
+
+      return sendSuccess(res, 200, 'Dashboard stats fetched', {
         todayAdmissions,
         todayCollection,
+        todayCurrentYearCollection,
+        todayOldFeesCollection,
+        todayReceiptsCount: successfulToday.length,
         pendingDocuments,
-      },
-      TEACHER: {
+      });
+    }
+
+    if (role === 'TEACHER') {
+      const assigned = req.user.assignedClasses || [];
+      const SchoolClass = require('../models/SchoolClass');
+      const allClasses = await SchoolClass.find().lean();
+      const validClassIds = allClasses
+        .filter((c) => {
+          const exactMatch = assigned.includes(c.name);
+          const sectionMatch = c.sections && c.sections.some((sec) => assigned.includes(`${c.name}-${sec}`));
+          return exactMatch || sectionMatch;
+        })
+        .map((c) => c._id);
+
+      const [todayAttendanceRecords, activeHomework] = await Promise.all([
+        Attendance.countDocuments({
+          date: { $gte: startOfDay, $lte: endOfDay },
+          classId: { $in: validClassIds },
+        }),
+        Homework.countDocuments({ teacherId: req.user._id, status: 'Active' }),
+      ]);
+
+      const teacherAssignments = assigned.length;
+      return sendSuccess(res, 200, 'Dashboard stats fetched', {
         todayClasses: teacherAssignments,
         pendingAttendance: Math.max(0, teacherAssignments - todayAttendanceRecords),
         pendingHomework: activeHomework,
-      },
-    };
+      });
+    }
 
-    const result = statsByRole[role] || statsByRole.ADMIN;
-    return sendSuccess(res, 200, 'Dashboard stats fetched', result);
+    const error = new Error('You do not have permission to access dashboard stats');
+    error.statusCode = 403;
+    throw error;
   } catch (error) {
     return sendError(res, error);
   }
@@ -212,9 +224,18 @@ const getDashboardStats = async (req, res) => {
 
 const getRecentActivity = async (req, res) => {
   try {
+    const role = String(req.user?.role || '').trim().toUpperCase();
+    const includeFinancial = role === 'ADMIN' || role === 'CLERK';
+
     const [recentStudents, recentPayments, recentNotices, recentExams] = await Promise.all([
-      Student.find().sort({ createdAt: -1 }).limit(3).lean(),
-      Payment.find().sort({ date: -1, createdAt: -1 }).limit(3).populate('studentId', 'name academic').lean(),
+      includeFinancial ? Student.find().sort({ createdAt: -1 }).limit(3).lean() : Promise.resolve([]),
+      includeFinancial
+        ? Payment.find({ status: { $nin: ['failed', 'cancelled', 'reversed'] } })
+            .sort({ date: -1, createdAt: -1 })
+            .limit(3)
+            .populate('studentId', 'name academic')
+            .lean()
+        : Promise.resolve([]),
       Notice.find().sort({ createdAt: -1 }).limit(3).lean(),
       Exam.find().sort({ createdAt: -1 }).limit(3).lean(),
     ]);
@@ -230,10 +251,11 @@ const getRecentActivity = async (req, res) => {
       });
     });
 
-    recentPayments.forEach((payment) => {
+    recentPayments.filter(isSuccessfulPayment).forEach((payment) => {
+      const isOldDues = String(payment.feeCategory || 'current_year').trim().toLowerCase() === 'old_dues';
       items.push({
         id: `payment-${payment._id}`,
-        action: 'Fee collected',
+        action: isOldDues ? 'Old fee collected' : 'Fee collected',
         detail: `Rs. ${payment.amount} from ${payment.studentId?.name || 'Student'}`,
         createdAt: payment.date || payment.createdAt,
       });

@@ -1,4 +1,4 @@
-const SelectInput = ({ label, value, onChange, options, placeholder, required = false, error }) => {
+const SelectInput = ({ label, value, onChange, options, placeholder, required = false, disabled = false, error }) => {
   return (
     <div>
       {label && (
@@ -11,7 +11,8 @@ const SelectInput = ({ label, value, onChange, options, placeholder, required = 
         value={value}
         onChange={onChange}
         required={required}
-        className={`input-field ${error ? 'border-red-300 focus:ring-red-500' : ''}`}
+        disabled={disabled}
+        className={`input-field ${disabled ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : ''} ${error ? 'border-red-300 focus:ring-red-500' : ''}`}
       >
         {placeholder && <option value="">{placeholder}</option>}
         {options.map((opt) => (

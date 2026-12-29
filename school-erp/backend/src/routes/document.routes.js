@@ -2,11 +2,13 @@ const express = require('express');
 
 const {
   getDocumentRecords,
+  getDocumentFile,
   createDocumentRecord,
   deleteDocumentRecord,
   getBonafide,
   getTC,
   getTCStatus,
+  getBulkTCStatuses,
   getTCHtml,
   getDuplicateTCHtml,
   createDuplicateTCRequest,
@@ -26,9 +28,9 @@ router.use(verifyToken);
 /* ================================================
    DOCUMENT RECORDS (admin + clerk)
    ================================================ */
-router.get('/', allowRoles('admin', 'clerk', 'teacher'), getDocumentRecords);
+router.get('/', allowRoles('admin', 'clerk'), getDocumentRecords);
 router.post('/', allowRoles('admin', 'clerk'), createDocumentRecord);
-router.delete('/:id', allowRoles('admin', 'clerk'), deleteDocumentRecord);
+router.delete('/:id', allowRoles('admin'), deleteDocumentRecord);
 
 /* ================================================
    BONAFIDE (admin + clerk)
@@ -49,6 +51,7 @@ router.get('/admission-form/:studentId/html', allowRoles('admin', 'clerk'), getA
 /* ================================================
    TC — STATUS (admin only)
    ================================================ */
+router.get('/tc-status', allowRoles('admin'), getBulkTCStatuses);
 router.get('/tc-status/:studentId', allowRoles('admin'), getTCStatus);
 
 /* ================================================
@@ -81,5 +84,10 @@ router.patch(
    TC — PRINT LOGS / AUDIT (admin only)
    ================================================ */
 router.get('/tc-print-logs', allowRoles('admin'), getTCPrintLogs);
+
+/* ================================================
+   SINGLE DOCUMENT FILE DOWNLOAD (keep after static routes)
+   ================================================ */
+router.get('/:id/file', allowRoles('admin', 'clerk'), getDocumentFile);
 
 module.exports = router;

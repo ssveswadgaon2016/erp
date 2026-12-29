@@ -14,6 +14,7 @@ const { User }              = require('./src/models/User');
 const SchoolClass           = require('./src/models/SchoolClass');
 const Subject               = require('./src/models/Subject');
 const Assignment            = require('./src/models/Assignment');
+const { syncTeacherDerivedProfile } = require('./src/services/assignment.service');
 const { Student }           = require('./src/models/Student');
 const StudentCounter        = require('./src/models/StudentCounter');
 const Attendance            = require('./src/models/Attendance');
@@ -134,16 +135,18 @@ async function seed() {
   // 5. TEACHER ASSIGNMENTS
   // ──────────────────────────────────────────────────────────────────────────
   console.log('🔗 Assigning teachers to classes …');
-  // Teacher 1 (Rajesh Kumar) → Class 10 Maths & Science
-  await Assignment.create({ teacherId: teacher1._id, classId: class10._id, subjectId: subjects['10'].Mathematics._id });
-  await Assignment.create({ teacherId: teacher1._id, classId: class10._id, subjectId: subjects['10'].Science._id });
-  // Teacher 2 (Priya Sharma) → Class 9 English & Hindi
-  await Assignment.create({ teacherId: teacher2._id, classId: class9._id,  subjectId: subjects['9'].English._id });
-  await Assignment.create({ teacherId: teacher2._id, classId: class9._id,  subjectId: subjects['9'].Hindi._id });
-  // Teacher 1 also teaches Class 8 Maths
-  await Assignment.create({ teacherId: teacher1._id, classId: class8._id,  subjectId: subjects['8'].Mathematics._id });
-  console.log(`   Rajesh Kumar → Class 10 (Maths, Science), Class 8 (Maths)`);
-  console.log(`   Priya Sharma → Class 9 (English, Hindi)\n`);
+  // Teacher 1 (Rajesh Kumar) → Class 10 (A, B) Maths & Science, Class 8 (A) Maths
+  await Assignment.create({ teacherId: teacher1._id, classId: class10._id, subjectId: subjects['10'].Mathematics._id, sections: ['A', 'B'], isClassTeacher: true });
+  await Assignment.create({ teacherId: teacher1._id, classId: class10._id, subjectId: subjects['10'].Science._id, sections: ['A', 'B'] });
+  // Teacher 2 (Priya Sharma) → Class 9 (A, B) English & Hindi
+  await Assignment.create({ teacherId: teacher2._id, classId: class9._id, subjectId: subjects['9'].English._id, sections: ['A', 'B'], isClassTeacher: true });
+  await Assignment.create({ teacherId: teacher2._id, classId: class9._id, subjectId: subjects['9'].Hindi._id, sections: ['A', 'B'] });
+  // Teacher 1 also teaches Class 8-A Maths
+  await Assignment.create({ teacherId: teacher1._id, classId: class8._id, subjectId: subjects['8'].Mathematics._id, sections: ['A'] });
+  await syncTeacherDerivedProfile(teacher1._id);
+  await syncTeacherDerivedProfile(teacher2._id);
+  console.log(`   Rajesh Kumar → Class 10 (A, B: Maths, Science), Class 8 (A: Maths)`);
+  console.log(`   Priya Sharma → Class 9 (A, B: English, Hindi)\n`);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 6. STUDENTS

@@ -22,9 +22,14 @@ const validateEnv = () => {
     process.exit(1);
   }
 
-  // Warn about weak JWT Secret
-  if (process.env.JWT_SECRET === 'replace_with_a_strong_secret') {
-    console.warn('\x1b[33m%s\x1b[0m', '⚠️ WARNING: JWT_SECRET is still using the default placeholder value. Please update it in production!');
+  // Warn about weak or placeholder JWT secrets
+  const jwtSecret = String(process.env.JWT_SECRET || '');
+  if (
+    jwtSecret === 'replace_with_a_strong_secret' ||
+    jwtSecret === 'production_secret_override_me' ||
+    jwtSecret.length < 16
+  ) {
+    console.warn('\x1b[33m%s\x1b[0m', '⚠️ WARNING: JWT_SECRET is weak or using a placeholder value. Please update it in production!');
   }
 
   // Set NODE_ENV to production if not set

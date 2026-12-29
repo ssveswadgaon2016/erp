@@ -60,6 +60,19 @@ const validateSubjectConfigFE = (subjects, className) => {
   return null;
 };
 
+const normalizeAcademicYearLabel = (value) => {
+  const trimmed = String(value || '').trim();
+  const shortMatch = trimmed.match(/^(\d{4})-(\d{2})$/);
+  if (shortMatch) {
+    const startYear = Number(shortMatch[1]);
+    const shortEnd = Number(shortMatch[2]);
+    if (shortEnd === (startYear + 1) % 100) {
+      return `${startYear}-${startYear + 1}`;
+    }
+  }
+  return trimmed;
+};
+
 const AdminExams = () => {
   const [activeModule, setActiveModule] = useState('exams');
   const [exams, setExams] = useState([]);
@@ -83,7 +96,7 @@ const AdminExams = () => {
     class: '',
     startDate: '',
     endDate: '',
-    academicYear: '2025-26',
+    academicYear: '2025-2026',
     examType: 'Unit Test',
     status: 'Draft',
     maxMarks: 100,
@@ -119,7 +132,7 @@ const AdminExams = () => {
 
       setClassOptions(options);
       setSelectedResultClass((prev) => prev || options[0]?.value || '');
-      setSelectedResultYear((prev) => prev || '2025-26');
+      setSelectedResultYear((prev) => prev || '2025-2026');
 
       setSelectedResultExam((prev) => prev || examData[0]?.name || '');
       setForm((prev) => ({ ...prev, class: prev.class || options[0]?.value || '' }));
@@ -509,8 +522,8 @@ const AdminExams = () => {
               value={selectedResultYear}
               onChange={(e) => setSelectedResultYear(e.target.value)}
               options={[
-                { value: '2025-26', label: '2025-26' },
-                { value: '2026-27', label: '2026-27' },
+                { value: '2025-2026', label: '2025-2026' },
+                { value: '2026-2027', label: '2026-2027' },
               ]}
             />
             <SelectInput
@@ -518,7 +531,7 @@ const AdminExams = () => {
               value={selectedResultExam}
               onChange={(e) => setSelectedResultExam(e.target.value)}
               placeholder="Choose exam"
-              options={exams.filter((exam) => exam.academicYear === selectedResultYear).map((exam) => ({ value: exam.name, label: exam.name }))}
+              options={exams.filter((exam) => normalizeAcademicYearLabel(exam.academicYear) === selectedResultYear).map((exam) => ({ value: exam.name, label: exam.name }))}
             />
             <SelectInput
               label="Select Class"
@@ -593,8 +606,8 @@ const AdminExams = () => {
                   value={form.academicYear}
                   onChange={(e) => setForm({ ...form, academicYear: e.target.value })}
                   options={[
-                    { value: '2025-26', label: '2025-26' },
-                    { value: '2026-27', label: '2026-27' },
+                    { value: '2025-2026', label: '2025-2026' },
+                    { value: '2026-2027', label: '2026-2027' },
                   ]}
                   required
                 />

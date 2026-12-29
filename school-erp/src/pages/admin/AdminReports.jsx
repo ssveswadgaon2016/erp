@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { getAllStudentsForReports, getAttendance, getExpenses, getFees, getTeachers } from '../../services/api';
+import {
+  getAllStudentsForReports,
+  getAttendance,
+  getExpenses,
+  getFeeReceiptsAnalytics,
+  getPendingFeesOverview,
+  getTeachers,
+  mapFeeStatus,
+} from '../../services/api';
 import PageHeader from '../../components/PageHeader';
 import Button from '../../components/Button';
-import { Download, BarChart3, TrendingUp, Users } from 'lucide-react';
+import { Download, BarChart3, TrendingUp, Users, Wallet } from 'lucide-react';
 import { exportRowsToPdf } from '../../utils/pdfExport';
 import { formatCurrency } from '../../utils/helpers';
 
@@ -10,6 +18,7 @@ const REPORT_CARDS = [
   { key: 'student-performance', title: 'Student Performance Report', desc: 'View detailed academic performance reports for all students.', icon: TrendingUp, color: 'bg-blue-50 text-blue-600' },
   { key: 'attendance', title: 'Attendance Report', desc: 'Class-wise and student-wise attendance analysis.', icon: BarChart3, color: 'bg-emerald-50 text-emerald-600' },
   { key: 'fees', title: 'Fee Collection Report', desc: 'Comprehensive fee collection and defaulter reports.', icon: Download, color: 'bg-amber-50 text-amber-600' },
+  { key: 'expenses', title: 'Expense Report', desc: 'Posted and reversed school expenses, strictly separate from fee collections.', icon: Wallet, color: 'bg-rose-50 text-rose-600' },
   { key: 'staff', title: 'Staff Report', desc: 'Teacher and staff information reports.', icon: Users, color: 'bg-violet-50 text-violet-600' },
 ];
 
@@ -42,8 +51,8 @@ const AdminReports = () => {
       title: 'Admin Reports Summary',
       fileName: `admin-reports-${Date.now()}.pdf`,
       summaryLines: [
-        `Total Expenses: ${expenseSummary?.totalAmount || 0}`,
-        `Total Records: ${expenseSummary?.totalRecords || 0}`,
+        `Total Expenses: ${expenseSummary?.totalExpense || 0}`,
+        `Total Records: ${expenseSummary?.count || 0}`,
       ],
       columns: [
         { header: 'Report Name', key: 'title' },
@@ -59,12 +68,27 @@ const AdminReports = () => {
 
     try {
       if (reportKey === 'student-performance') {
-        const students = await getAllStudentsForReports({ pageSize: 100 });
+        const [students, feeOverview] = await Promise.all([
+          getAllStudentsForReports({ pageSize: 100 }),
+          getPendingFeesOverview().catch(() => null),
+        ]);
+
+        const feeStatusByStudent = new Map(
+          (feeOverview?.studentWiseDetails || []).map((row) => [
+            row.id,
+            mapFeeStatus(row.status) || 'N/A',
+          ])
+        );
+
+        const rows = students.map((student) => ({
+          ...student,
+          feeStatus: feeStatusByStudent.get(student.id) || student.feeStatus || 'N/A',
+        }));
 
         exportRowsToPdf({
           title: 'Student Performance Report',
           fileName: `student-performance-${Date.now()}.pdf`,
-          summaryLines: [`Total Students: ${students.length}`],
+          summaryLines: [`Total Students: ${rows.length}`],
           columns: [
             { header: 'Student Name', key: 'name' },
             { header: 'Class', key: 'class' },
@@ -72,7 +96,7 @@ const AdminReports = () => {
             { header: 'Status', key: 'status' },
             { header: 'Fee Status', key: 'feeStatus' },
           ],
-          rows: students,
+          rows,
         });
 
         return;
@@ -109,35 +133,90 @@ const AdminReports = () => {
       }
 
       if (reportKey === 'fees') {
-        const fees = await getFees();
-        const totalCollected = fees.reduce((sum, row) => sum + row.paid, 0);
-        const totalDue = fees.reduce((sum, row) => sum + row.due, 0);
+        const [analytics, feeOverview] = await Promise.all([
+          getFeeReceiptsAnalytics({ academicYear: 'all' }),
+          getPendingFeesOverview().catch(() => null),
+        ]);
+
+        const receipts = analytics?.receipts || [];
+        const summary = analytics?.summary || {};
+        const summaryLines = [
+          `Total Receipts (All-Time, Incl. Inactive/TC): ${summary.receiptCount ?? receipts.length}`,
+          `Total Collected (All-Time): ${formatCurrency(summary.allTimeTotal || 0)}`,
+          `Active Students Collected: ${formatCurrency(summary.activeCollected || 0)}`,
+          `Inactive / TC Collected: ${formatCurrency(summary.inactiveCollected || 0)}`,
+        ];
+
+        if (feeOverview?.schoolTotals) {
+          summaryLines.push(
+            `Current Active Expected (${feeOverview.academicYear}): ${formatCurrency(feeOverview.schoolTotals.totalFees || 0)}`,
+            `Current Active Pending (${feeOverview.academicYear}): ${formatCurrency(feeOverview.schoolTotals.pendingFees || 0)}`
+          );
+        }
 
         exportRowsToPdf({
-          title: 'Fee Collection Report',
+          title: 'Fee Collection Report (Payment-Backed)',
           fileName: `fee-collection-${Date.now()}.pdf`,
-          summaryLines: [
-            `Total Records: ${fees.length}`,
-            `Total Collected: ${formatCurrency(totalCollected)}`,
-            `Total Due: ${formatCurrency(totalDue)}`,
-          ],
+          summaryLines,
           columns: [
-            { header: 'Student', key: 'studentName' },
+            { header: 'Receipt No', key: 'receiptText' },
+            { header: 'Student', key: 'student' },
+            { header: 'Student Status', key: 'studentStatusLabel' },
             { header: 'Class', key: 'class' },
-            { header: 'Total Fee', key: 'amountText' },
-            { header: 'Paid', key: 'paidText' },
-            { header: 'Due', key: 'dueText' },
-            { header: 'Status', key: 'status' },
-            { header: 'Date', key: 'date' },
+            { header: 'Amount', key: 'amountText' },
+            { header: 'Date', key: 'dateText' },
+            { header: 'Mode', key: 'mode' },
+            { header: 'Category', key: 'feeCategory' },
           ],
-          rows: fees.map((item) => ({
+          rows: receipts.map((item) => ({
             ...item,
+            receiptText: `#${item.receiptNo}`,
+            studentStatusLabel:
+              item.studentStatus === 'inactive'
+                ? item.isTCIssued
+                  ? 'Inactive (TC)'
+                  : 'Inactive'
+                : item.studentStatus || '-',
             amountText: formatCurrency(item.amount),
-            paidText: formatCurrency(item.paid),
-            dueText: formatCurrency(item.due),
+            dateText: item.date ? new Date(item.date).toISOString().split('T')[0] : '-',
+            feeCategory: item.feeCategory || 'current_year',
           })),
         });
 
+        return;
+      }
+
+      if (reportKey === 'expenses') {
+        const expData = await getExpenses();
+        const rows = expData?.expenses || [];
+        const sum = expData?.summary || {};
+        exportRowsToPdf({
+          title: 'School Expense Report (Separate from Fee Collections)',
+          fileName: `expense-report-${Date.now()}.pdf`,
+          summaryLines: [
+            `Net Posted Expenses: ${formatCurrency(sum.totalExpense || 0)} (${sum.count || 0} posted)`,
+            `Reversed Expenses (Excluded from Net): ${formatCurrency(sum.reversedTotal || 0)} (${sum.reversedCount || 0} reversed)`,
+          ],
+          columns: [
+            { header: 'Voucher', key: 'voucherNo' },
+            { header: 'Date', key: 'dateText' },
+            { header: 'Title', key: 'title' },
+            { header: 'Category', key: 'catLabel' },
+            { header: 'Vendor', key: 'vendorName' },
+            { header: 'Mode', key: 'paymentMode' },
+            { header: 'Amount', key: 'amountText' },
+            { header: 'Status', key: 'statusText' },
+          ],
+          rows: rows.map((item) => ({
+            ...item,
+            voucherNo: item.voucherNo || '-',
+            dateText: item.date ? new Date(item.date).toISOString().split('T')[0] : '-',
+            catLabel: item.categoryLabel || item.category,
+            vendorName: item.vendor?.name || '-',
+            amountText: formatCurrency(item.amount),
+            statusText: String(item.status || 'posted').toUpperCase(),
+          })),
+        });
         return;
       }
 
@@ -179,7 +258,7 @@ const AdminReports = () => {
 
       <PageHeader
         title="Reports"
-        subtitle={loading ? 'Loading report summary...' : `Total Expenses: ${expenseSummary?.totalAmount || 0}`}
+        subtitle={loading ? 'Loading report summary...' : `Net Posted Expenses: ${formatCurrency(expenseSummary?.totalExpense || 0)}`}
       >
         <Button variant="secondary" onClick={handleExportAll}><Download className="w-4 h-4" /> Export All</Button>
       </PageHeader>

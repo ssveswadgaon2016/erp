@@ -3,38 +3,25 @@ const {
   isValidObjectId,
   sendSuccess,
   sendError,
-  ensureClassExists,
-  ensureSubjectExists,
-  ensureTeacherExists,
 } = require('../services/academic.service');
+const {
+  createValidatedAssignment,
+  updateValidatedAssignment,
+  deleteValidatedAssignment,
+} = require('../services/assignment.service');
 
 const assignTeacher = async (req, res) => {
   try {
-    const { teacherId, classId, subjectId } = req.body;
+    const { teacherId, classId, subjectId, sections, isClassTeacher } = req.body;
+    const populatedAssignment = await createValidatedAssignment({
+      teacherId,
+      classId,
+      subjectId,
+      sections,
+      isClassTeacher,
+    });
 
-    if (!teacherId || !classId || !subjectId) {
-      const error = new Error('teacherId, classId and subjectId are required');
-      error.statusCode = 400;
-      throw error;
-    }
-
-    if (!isValidObjectId(teacherId) || !isValidObjectId(classId) || !isValidObjectId(subjectId)) {
-      const error = new Error('teacherId, classId and subjectId must be valid ids');
-      error.statusCode = 400;
-      throw error;
-    }
-
-    await ensureTeacherExists(teacherId);
-    await ensureClassExists(classId);
-    await ensureSubjectExists(subjectId);
-
-    const assignment = await Assignment.create({ teacherId, classId, subjectId });
-    const populatedAssignment = await Assignment.findById(assignment._id)
-      .populate('teacherId', 'name email role')
-      .populate('classId', 'name sections')
-      .populate('subjectId', 'name');
-
-    return sendSuccess(res, 201, 'Operation successful', populatedAssignment);
+    return sendSuccess(res, 201, 'Assignment created successfully', populatedAssignment);
   } catch (error) {
     if (error.code === 11000) {
       error.statusCode = 409;
@@ -45,12 +32,45 @@ const assignTeacher = async (req, res) => {
   }
 };
 
+const updateAssignment = async (req, res) => {
+  try {
+    const updated = await updateValidatedAssignment(req.params.id, req.body);
+    return sendSuccess(res, 200, 'Assignment updated successfully', updated);
+  } catch (error) {
+    if (error.code === 11000) {
+      error.statusCode = 409;
+      error.message = 'Duplicate teacher assignment';
+    }
+
+    return sendError(res, error);
+  }
+};
+
+const deleteAssignment = async (req, res) => {
+  try {
+    const deleted = await deleteValidatedAssignment(req.params.id);
+    return sendSuccess(res, 200, 'Assignment deleted successfully', deleted);
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
 const getAssignments = async (req, res) => {
   try {
-    const assignments = await Assignment.find()
-      .populate('teacherId', 'name email role')
+    const filter = {};
+    if (req.query.teacherId) {
+      if (!isValidObjectId(req.query.teacherId)) {
+        const error = new Error('Invalid teacherId');
+        error.statusCode = 400;
+        throw error;
+      }
+      filter.teacherId = req.query.teacherId;
+    }
+
+    const assignments = await Assignment.find(filter)
+      .populate('teacherId', 'name email role status')
       .populate('classId', 'name sections')
-      .populate('subjectId', 'name')
+      .populate('subjectId', 'name classId')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -78,9 +98,9 @@ const getTeacherAssignments = async (req, res) => {
     }
 
     const assignments = await Assignment.find({ teacherId })
-      .populate('teacherId', 'name email role')
+      .populate('teacherId', 'name email role status')
       .populate('classId', 'name sections')
-      .populate('subjectId', 'name')
+      .populate('subjectId', 'name classId')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -92,6 +112,8 @@ const getTeacherAssignments = async (req, res) => {
 
 module.exports = {
   assignTeacher,
+  updateAssignment,
+  deleteAssignment,
   getAssignments,
   getTeacherAssignments,
 };

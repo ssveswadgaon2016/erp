@@ -17,9 +17,8 @@ router.get('/', allowRoles('admin', 'teacher'), getMarks);
 router.post('/bulk', allowRoles('admin', 'teacher'), saveMarks);
 router.put('/unlock', allowRoles('admin', 'teacher'), unlockSubmission);
 
-// Using verifyToken to ensure only authenticated users can access,
-// but in the future this could be made public or use a different auth for students
-router.get('/student/:studentId/exam/:examName', getStudentMarks);
+// Using verifyToken + allowRoles to ensure only authorized staff roles can access student marks
+router.get('/student/:studentId/exam/:examName', allowRoles('admin', 'clerk', 'teacher'), getStudentMarks);
 
 // Class Result Sheet for Admins/Clerks (Module 7)
 router.get('/class-sheet', allowRoles('admin', 'clerk'), getClassResultSheet);

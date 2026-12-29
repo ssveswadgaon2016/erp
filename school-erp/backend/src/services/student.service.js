@@ -162,6 +162,19 @@ const normalizeStudentPayload = (payload, forUpdate = false) => {
     updates.academic = {};
     if (academic.class !== undefined) updates.academic.class = String(academic.class).trim();
     if (academic.section !== undefined) updates.academic.section = String(academic.section).trim();
+    if (academic.rollNumber !== undefined) {
+      if (academic.rollNumber === null || academic.rollNumber === '') {
+        updates.academic.rollNumber = null;
+      } else {
+        const parsedRoll = Number(academic.rollNumber);
+        if (Number.isNaN(parsedRoll)) {
+          const error = new Error('rollNumber must be a valid number');
+          error.statusCode = 400;
+          throw error;
+        }
+        updates.academic.rollNumber = parsedRoll;
+      }
+    }
 
     if (academic.admissionDate !== undefined) updates.academic.admissionDate = academic.admissionDate;
   }

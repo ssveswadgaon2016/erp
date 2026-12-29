@@ -15,6 +15,17 @@ const registerUser = asyncHandler(async (req, res) => {
     throw error;
   }
 
+  if (
+    typeof name !== 'string' ||
+    typeof email !== 'string' ||
+    typeof password !== 'string' ||
+    typeof role !== 'string'
+  ) {
+    const error = new Error('name, email, password and role must be strings');
+    error.statusCode = 400;
+    throw error;
+  }
+
   if (!USER_ROLES.includes(role)) {
     const error = new Error(`role must be one of: ${USER_ROLES.join(', ')}`);
     error.statusCode = 400;
@@ -33,8 +44,8 @@ const registerUser = asyncHandler(async (req, res) => {
 const loginUser = asyncHandler(async (req, res) => {
   const { email, password } = req.body;
 
-  if (!email || !password) {
-    const error = new Error('email and password are required');
+  if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
+    const error = new Error('Valid email and password strings are required');
     error.statusCode = 400;
     throw error;
   }

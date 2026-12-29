@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Student = require('../models/Student').Student;
 const Fee = require('../models/Fee');
@@ -5,7 +6,6 @@ const Payment = require('../models/Payment');
 const { DocumentRecord, DOCUMENT_TYPES, DOCUMENT_STATUSES } = require('../models/DocumentRecord');
 const { TCDuplicateRequest } = require('../models/TCDuplicateRequest');
 const TCPrintLog = require('../models/TCPrintLog');
-const TCCounter = require('../models/TCCounter');
 
 const {
   generateBonafideHtml,
@@ -19,14 +19,110 @@ const {
 
 const isValidObjectId = (value) => mongoose.Types.ObjectId.isValid(value);
 
+const ALLOWED_UPLOAD_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+
+const hasValidMagicBytes = (buffer, mimeType) => {
+  if (!buffer || buffer.length < 4) return false;
+  if (mimeType === 'application/pdf') {
+    return buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+  }
+  if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      buffer.length >= 8 &&
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+};
+
+const validateUploadedDataUrl = (rawDataUrl, { maxBytes, declaredMime = '' } = {}) => {
+  const value = String(rawDataUrl || '');
+  const match = value.match(/^data:([a-zA-Z0-9.+/-]+);base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!match) {
+    const error = new Error('Invalid document file format; expected a base64 data URL.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const parsedMime = match[1].trim().toLowerCase();
+  if (!ALLOWED_UPLOAD_MIME_TYPES.has(parsedMime)) {
+    const error = new Error('Only PDF, JPG, PNG, and WebP files are allowed.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (declaredMime) {
+    const normalizedDeclared = String(declaredMime).trim().toLowerCase();
+    const canonicalParsed = parsedMime === 'image/jpg' ? 'image/jpeg' : parsedMime;
+    const canonicalDeclared = normalizedDeclared === 'image/jpg' ? 'image/jpeg' : normalizedDeclared;
+    if (canonicalDeclared && canonicalDeclared !== 'application/octet-stream' && canonicalDeclared !== canonicalParsed) {
+      const error = new Error('Declared file MIME type does not match uploaded file data.');
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  const compactBase64 = match[2].replace(/\s+/g, '');
+  const decoded = Buffer.from(compactBase64, 'base64');
+  if (decoded.length === 0) {
+    const error = new Error('Uploaded file is empty.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (maxBytes && decoded.length > maxBytes) {
+    const error = new Error(`File size must not exceed ${Math.round(maxBytes / (1024 * 1024))}MB.`);
+    error.statusCode = 413;
+    throw error;
+  }
+
+  if (!hasValidMagicBytes(decoded, parsedMime)) {
+    const error = new Error('Uploaded file content does not match declared file type.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  return {
+    mimeType: parsedMime === 'image/jpg' ? 'image/jpeg' : parsedMime,
+    byteSize: decoded.length,
+    dataUrl: `data:${parsedMime};base64,${compactBase64}`,
+  };
+};
+
+const escapeHtml = (value) =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 const findStudent = async (identifier) => {
   if (isValidObjectId(identifier)) {
-    const byId = await Student.findById(identifier);
+    const byId = await Student.findById(identifier).select('-passportPhoto').lean();
     if (byId) return byId;
   }
 
-  const byStudentId = await Student.findOne({ studentId: identifier });
-  return byStudentId;
+  return Student.findOne({ studentId: identifier }).select('-passportPhoto').lean();
 };
 
 const sendPdfResponse = (res, pdfBuffer, filename) => {
@@ -50,13 +146,12 @@ const sendError = (res, error) => {
   });
 };
 
-// Generate a friendly HTML page for print window when data is missing
 const noDataHtml = (title, message) => `
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>${title}</title>
+  <title>${escapeHtml(title)}</title>
   <style>
     body { margin: 0; padding: 60px 32px; font-family: Arial, sans-serif; background: #f8fafc; color: #1f2937; text-align: center; }
     .card { max-width: 480px; margin: 0 auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 40px 32px; }
@@ -68,29 +163,16 @@ const noDataHtml = (title, message) => `
 </head>
 <body>
   <div class="card">
-    <h1>${title}</h1>
-    <p>${message}</p>
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(message)}</p>
     <button class="btn" onclick="window.close()">Close Window</button>
   </div>
 </body>
 </html>
 `;
 
-// Generate a unique TC number: TC-2026-001
-const getNextTcNumber = async () => {
-  const year = new Date().getFullYear();
-  const key = `tc:${year}`;
-  const counter = await TCCounter.findOneAndUpdate(
-    { _id: key },
-    { $inc: { seq: 1 } },
-    { new: true, upsert: true }
-  );
-  return `TC-${year}-${String(counter.seq).padStart(3, '0')}`;
-};
-
-// Generate a verification code: SVES-{tcNumber}-{XXXX}
 const makeVerificationCode = (tcNumber) => {
-  const rand = Math.random().toString(36).toUpperCase().slice(2, 6);
+  const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
   return `SVES-${tcNumber}-${rand}`;
 };
 
@@ -105,26 +187,84 @@ const getClientIp = (req) =>
 
 const getDocumentRecords = async (req, res) => {
   try {
-    const records = await DocumentRecord.find()
-      .populate('studentId', 'name studentId')
-      .sort({ createdAt: -1 })
+    const pipeline = [
+      { $sort: { createdAt: -1 } },
+    ];
+
+    if (req.query.studentId && isValidObjectId(req.query.studentId)) {
+      pipeline.unshift({
+        $match: { studentId: new mongoose.Types.ObjectId(req.query.studentId) },
+      });
+    }
+
+    const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+    if (hasPagination) {
+      const page = Math.max(Number.parseInt(req.query.page || '1', 10) || 1, 1);
+      const limit = Math.min(Math.max(Number.parseInt(req.query.limit || '50', 10) || 50, 1), 500);
+      pipeline.push({ $skip: (page - 1) * limit }, { $limit: limit });
+    }
+
+    pipeline.push(
+      {
+        $lookup: {
+          from: 'students',
+          localField: 'studentId',
+          foreignField: '_id',
+          as: 'studentDoc',
+          pipeline: [{ $project: { name: 1, studentId: 1 } }],
+        },
+      },
+      {
+        $project: {
+          _id: 1,
+          name: 1,
+          type: 1,
+          status: 1,
+          fileName: 1,
+          fileMimeType: 1,
+          fileSize: 1,
+          date: '$createdAt',
+          studentId: 1,
+          student: { $ifNull: [{ $arrayElemAt: ['$studentDoc.name', 0] }, '-'] },
+          hasFile: { $ne: [{ $ifNull: ['$fileData', ''] }, ''] },
+        },
+      }
+    );
+
+    const formatted = await DocumentRecord.aggregate(pipeline);
+    return sendSuccess(res, 200, 'Document records fetched', formatted);
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+const getDocumentFile = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!isValidObjectId(id)) {
+      const error = new Error('Invalid document id');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const record = await DocumentRecord.findById(id)
+      .select('name type fileName fileMimeType fileSize fileData')
       .lean();
 
-    const formatted = records.map((record) => ({
-      _id: record._id,
-      name: record.name,
-      student: record.studentId?.name || '-',
-      studentId: record.studentId?._id,
-      type: record.type,
-      date: record.createdAt,
-      status: record.status,
-      fileName: record.fileName,
-      fileMimeType: record.fileMimeType,
-      fileSize: record.fileSize,
-      hasFile: Boolean(record.fileData),
-    }));
+    if (!record) {
+      const error = new Error('Document record not found');
+      error.statusCode = 404;
+      throw error;
+    }
 
-    return sendSuccess(res, 200, 'Document records fetched', formatted);
+    if (!record.fileData) {
+      const error = new Error('No file attached to this document record');
+      error.statusCode = 404;
+      throw error;
+    }
+
+    return sendSuccess(res, 200, 'Document file fetched', record);
   } catch (error) {
     return sendError(res, error);
   }
@@ -155,11 +295,10 @@ const createDocumentRecord = async (req, res) => {
       throw error;
     }
 
-    if (!String(fileData).startsWith('data:')) {
-      const error = new Error('Invalid document file format');
-      error.statusCode = 400;
-      throw error;
-    }
+    const validatedUpload = validateUploadedDataUrl(fileData, {
+      maxBytes: 3 * 1024 * 1024,
+      declaredMime: fileMimeType,
+    });
 
     if (!isValidObjectId(studentId)) {
       const error = new Error('Invalid studentId');
@@ -179,7 +318,7 @@ const createDocumentRecord = async (req, res) => {
       throw error;
     }
 
-    const student = await Student.findById(studentId).select('_id name');
+    const student = await Student.findById(studentId).select('_id name').lean();
     if (!student) {
       const error = new Error('Student not found');
       error.statusCode = 404;
@@ -192,28 +331,24 @@ const createDocumentRecord = async (req, res) => {
       type,
       status,
       fileName: String(fileName || '').trim(),
-      fileMimeType: String(fileMimeType || '').trim(),
-      fileSize: Number(fileSize || 0),
-      fileData: String(fileData || ''),
+      fileMimeType: validatedUpload.mimeType,
+      fileSize: validatedUpload.byteSize,
+      fileData: validatedUpload.dataUrl,
       uploadedBy: req.user._id,
     });
 
-    const populated = await DocumentRecord.findById(record._id)
-      .populate('studentId', 'name studentId')
-      .lean();
-
     return sendSuccess(res, 201, 'Document record created', {
-      _id: populated._id,
-      name: populated.name,
-      student: populated.studentId?.name || '-',
-      studentId: populated.studentId?._id,
-      type: populated.type,
-      date: populated.createdAt,
-      status: populated.status,
-      fileName: populated.fileName,
-      fileMimeType: populated.fileMimeType,
-      fileSize: populated.fileSize,
-      hasFile: Boolean(populated.fileData),
+      _id: record._id,
+      name: record.name,
+      student: student.name || '-',
+      studentId: student._id,
+      type: record.type,
+      date: record.createdAt,
+      status: record.status,
+      fileName: record.fileName,
+      fileMimeType: record.fileMimeType,
+      fileSize: record.fileSize,
+      hasFile: Boolean(record.fileData),
     });
   } catch (error) {
     return sendError(res, error);
@@ -230,7 +365,9 @@ const deleteDocumentRecord = async (req, res) => {
       throw error;
     }
 
-    const record = await DocumentRecord.findByIdAndDelete(id).lean();
+    const record = await DocumentRecord.findByIdAndDelete(id)
+      .select('-fileData')
+      .lean();
 
     if (!record) {
       const error = new Error('Document record not found');
@@ -248,18 +385,35 @@ const deleteDocumentRecord = async (req, res) => {
    BONAFIDE
    ============================================================ */
 
+const getActiveSessionSafe = async () => {
+  try {
+    const SchoolSetting = require('../models/SchoolSetting');
+    if (SchoolSetting && typeof SchoolSetting.findOne === 'function') {
+      if (SchoolSetting.base && SchoolSetting.db && SchoolSetting.db.readyState !== 1) return '';
+      const doc = await SchoolSetting.findOne().select('session').lean();
+      return String(doc?.session || '').trim();
+    }
+  } catch {
+    // Fall back cleanly in tests or when unconfigured
+  }
+  return '';
+};
+
 const getBonafide = async (req, res) => {
   try {
     const { studentId } = req.params;
 
-    const student = await findStudent(studentId);
+    const [student, activeAcademicYear] = await Promise.all([
+      findStudent(studentId),
+      getActiveSessionSafe(),
+    ]);
     if (!student) {
       return res.status(200).send(noDataHtml('Student Not Found', 'The selected student could not be found in the system.'));
     }
 
-    const html = await generateBonafideHtml(student);
+    const html = await generateBonafideHtml(student, { activeAcademicYear });
 
-    res.setHeader('Content-Type', 'text/html');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.status(200).send(html);
   } catch (error) {
     return res.status(200).send(noDataHtml('Error', `An error occurred while generating the bonafide: ${error.message}`));
@@ -267,7 +421,7 @@ const getBonafide = async (req, res) => {
 };
 
 /* ============================================================
-   TC — STATUS CHECK
+   TC — STATUS CHECK (SINGLE & BULK)
    ============================================================ */
 
 const getTCStatus = async (req, res) => {
@@ -282,17 +436,16 @@ const getTCStatus = async (req, res) => {
     const printCount = student.tcCertificate?.downloadCount || 0;
     const firstPrintedAt = student.tcCertificate?.firstDownloadedAt || null;
 
-    // Count approved (unconsumed) duplicate requests
-    const pendingDuplicates = await TCDuplicateRequest.countDocuments({
-      studentId: student._id,
-      status: 'approved',
-      consumed: false,
-    });
-
-    // Count all duplicate requests
-    const totalDuplicates = await TCDuplicateRequest.countDocuments({
-      studentId: student._id,
-    });
+    const [pendingDuplicates, totalDuplicates] = await Promise.all([
+      TCDuplicateRequest.countDocuments({
+        studentId: student._id,
+        status: 'approved',
+        consumed: false,
+      }),
+      TCDuplicateRequest.countDocuments({
+        studentId: student._id,
+      }),
+    ]);
 
     return sendSuccess(res, 200, 'TC status fetched', {
       studentId: student._id,
@@ -309,8 +462,86 @@ const getTCStatus = async (req, res) => {
   }
 };
 
+const getBulkTCStatuses = async (req, res) => {
+  try {
+    const studentFilter = {};
+
+    if (req.query.studentIds) {
+      const ids = String(req.query.studentIds)
+        .split(',')
+        .map((id) => id.trim())
+        .filter(isValidObjectId);
+
+      if (ids.length > 0) {
+        studentFilter._id = { $in: ids };
+      }
+    }
+
+    const students = await Student.find(studentFilter)
+      .select('_id studentId name tcCertificate.downloadCount tcCertificate.firstDownloadedAt')
+      .lean();
+
+    const studentObjectIds = students.map((s) => s._id);
+
+    const requestAgg = studentObjectIds.length > 0
+      ? await TCDuplicateRequest.aggregate([
+          { $match: { studentId: { $in: studentObjectIds } } },
+          {
+            $group: {
+              _id: '$studentId',
+              totalDuplicates: { $sum: 1 },
+              pendingDuplicates: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $eq: ['$status', 'approved'] }, { $eq: ['$consumed', false] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+      : [];
+
+    const dupMap = new Map(
+      requestAgg.map((entry) => [
+        String(entry._id),
+        {
+          totalDuplicates: entry.totalDuplicates || 0,
+          pendingDuplicates: entry.pendingDuplicates || 0,
+        },
+      ])
+    );
+
+    const statuses = {};
+    for (const student of students) {
+      const printCount = student.tcCertificate?.downloadCount || 0;
+      const dupStats = dupMap.get(String(student._id)) || {
+        totalDuplicates: 0,
+        pendingDuplicates: 0,
+      };
+
+      statuses[student.studentId] = {
+        studentId: student._id,
+        studentCode: student.studentId,
+        studentName: student.name,
+        printCount,
+        firstPrintedAt: student.tcCertificate?.firstDownloadedAt || null,
+        canPrintOriginal: printCount === 0,
+        pendingDuplicates: dupStats.pendingDuplicates,
+        totalDuplicates: dupStats.totalDuplicates,
+      };
+    }
+
+    return sendSuccess(res, 200, 'Bulk TC statuses fetched', statuses);
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
 /* ============================================================
-   TC — ORIGINAL HTML (for print window — no PDF file)
+   TC — ORIGINAL HTML (for print window — one-time enforced)
    ============================================================ */
 
 const getTCHtml = async (req, res) => {
@@ -322,7 +553,12 @@ const getTCHtml = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Student not found', data: null });
     }
 
-    // If already printed, reuse the existing tcNumber, else generate a new one
+    if ((student.tcCertificate?.downloadCount || 0) > 0) {
+      const error = new Error('Original Transfer Certificate has already been printed. Please request a Duplicate TC.');
+      error.statusCode = 409;
+      throw error;
+    }
+
     const manualTcNumber = req.query.tc_number;
     if (!manualTcNumber) {
       const error = new Error('TC Number is required.');
@@ -332,31 +568,40 @@ const getTCHtml = async (req, res) => {
     const tcNumber = manualTcNumber;
     const verificationCode = makeVerificationCode(tcNumber);
 
-    const html = generateTCHtml(student, { 
+    const html = generateTCHtml(student, {
       ...req.query,
-      tc_number: tcNumber, 
+      tc_number: tcNumber,
       verification_code: verificationCode,
     });
 
-    // Update student TC tracking
     const now = new Date();
-    const setFields = {
-      'tcCertificate.tcNumber': tcNumber,
-      'tcCertificate.lastDownloadedAt': now,
-      'tcCertificate.lastDownloadedBy': req.user._id,
-    };
-    
-    // Only set firstDownloadedAt if it hasn't been set yet
-    if (!student.tcCertificate?.firstDownloadedAt) {
-      setFields['tcCertificate.firstDownloadedAt'] = now;
+    const claimed = await Student.findOneAndUpdate(
+      {
+        _id: student._id,
+        $or: [
+          { 'tcCertificate.downloadCount': 0 },
+          { 'tcCertificate.downloadCount': { $exists: false } },
+          { 'tcCertificate.downloadCount': null },
+        ],
+      },
+      {
+        $inc: { 'tcCertificate.downloadCount': 1 },
+        $set: {
+          'tcCertificate.tcNumber': tcNumber,
+          'tcCertificate.firstDownloadedAt': now,
+          'tcCertificate.lastDownloadedAt': now,
+          'tcCertificate.lastDownloadedBy': req.user._id,
+        },
+      },
+      { new: true }
+    );
+
+    if (!claimed) {
+      const error = new Error('Original Transfer Certificate has already been printed. Please request a Duplicate TC.');
+      error.statusCode = 409;
+      throw error;
     }
 
-    await Student.findByIdAndUpdate(student._id, {
-      $inc: { 'tcCertificate.downloadCount': 1 },
-      $set: setFields,
-    });
-
-    // Record in print log
     await TCPrintLog.create({
       studentId: student._id,
       printedBy: req.user._id,
@@ -366,7 +611,6 @@ const getTCHtml = async (req, res) => {
       userAgent: req.headers['user-agent'] || '',
     });
 
-    // Return HTML for client to open in print window
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader('X-TC-Number', tcNumber);
@@ -377,7 +621,7 @@ const getTCHtml = async (req, res) => {
 };
 
 /* ============================================================
-   TC — LEGACY PDF (kept for backward compat if needed)
+   TC — LEGACY PDF (one-time enforced)
    ============================================================ */
 
 const getTC = async (req, res) => {
@@ -389,22 +633,40 @@ const getTC = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Student not found', data: null });
     }
 
+    if ((student.tcCertificate?.downloadCount || 0) > 0) {
+      const error = new Error('Original Transfer Certificate has already been printed. Please request a Duplicate TC.');
+      error.statusCode = 409;
+      throw error;
+    }
+
     const pdfBuffer = await generateTC(student);
     const now = new Date();
 
-    const setFields = {
-      'tcCertificate.lastDownloadedAt': now,
-      'tcCertificate.lastDownloadedBy': req.user._id,
-    };
+    const claimed = await Student.findOneAndUpdate(
+      {
+        _id: student._id,
+        $or: [
+          { 'tcCertificate.downloadCount': 0 },
+          { 'tcCertificate.downloadCount': { $exists: false } },
+          { 'tcCertificate.downloadCount': null },
+        ],
+      },
+      {
+        $inc: { 'tcCertificate.downloadCount': 1 },
+        $set: {
+          'tcCertificate.firstDownloadedAt': now,
+          'tcCertificate.lastDownloadedAt': now,
+          'tcCertificate.lastDownloadedBy': req.user._id,
+        },
+      },
+      { new: true }
+    );
 
-    if (!student.tcCertificate?.firstDownloadedAt) {
-      setFields['tcCertificate.firstDownloadedAt'] = now;
+    if (!claimed) {
+      const error = new Error('Original Transfer Certificate has already been printed. Please request a Duplicate TC.');
+      error.statusCode = 409;
+      throw error;
     }
-
-    await Student.findByIdAndUpdate(student._id, {
-      $inc: { 'tcCertificate.downloadCount': 1 },
-      $set: setFields,
-    });
 
     return sendPdfResponse(res, pdfBuffer, `transfer-certificate-${student.studentId}.pdf`);
   } catch (error) {
@@ -452,28 +714,42 @@ const getDuplicateTCHtml = async (req, res) => {
       throw error;
     }
 
-    if (!request.duplicateTcNumber || request.duplicateTcNumber !== manualTcNumber) {
-      request.duplicateTcNumber = manualTcNumber;
-    }
-
     const html = generateDuplicateTCHtml(student, request, {
       ...req.query,
       duplicate_tc_number: manualTcNumber,
-      verification_code: makeVerificationCode(request.duplicateTcNumber),
+      verification_code: makeVerificationCode(manualTcNumber),
     });
 
-    // Mark request as consumed
-    request.consumed = true;
-    request.consumedAt = new Date();
-    await request.save();
+    const consumedAt = new Date();
+    const consumedRequest = await TCDuplicateRequest.findOneAndUpdate(
+      {
+        _id: request._id,
+        studentId: student._id,
+        status: 'approved',
+        consumed: false,
+      },
+      {
+        $set: {
+          duplicateTcNumber: manualTcNumber,
+          consumed: true,
+          consumedAt,
+        },
+      },
+      { new: true }
+    );
 
-    // Log print
+    if (!consumedRequest) {
+      const error = new Error('Duplicate TC request has already been consumed.');
+      error.statusCode = 409;
+      throw error;
+    }
+
     await TCPrintLog.create({
       studentId: student._id,
       printedBy: req.user._id,
       printType: 'duplicate',
-      tcNumber: request.duplicateTcNumber,
-      duplicateRequestId: request._id,
+      tcNumber: consumedRequest.duplicateTcNumber,
+      duplicateRequestId: consumedRequest._id,
       ipAddress: getClientIp(req),
       userAgent: req.headers['user-agent'] || '',
     });
@@ -500,7 +776,6 @@ const createDuplicateTCRequest = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Student not found', data: null });
     }
 
-    // Must have had original printed first
     if ((student.tcCertificate?.downloadCount || 0) === 0) {
       const error = new Error('Original TC has not been printed yet. Print the original TC first.');
       error.statusCode = 400;
@@ -519,52 +794,38 @@ const createDuplicateTCRequest = async (req, res) => {
       throw error;
     }
 
-    const ALLOWED_MIME = ['application/pdf', 'image/jpeg', 'image/png', 'image/jpg'];
-    if (documentMimeType && !ALLOWED_MIME.includes(documentMimeType)) {
-      const error = new Error('Only PDF, JPG, and PNG files are allowed.');
-      error.statusCode = 400;
-      throw error;
-    }
-
-    const MAX_SIZE = 5 * 1024 * 1024; // 5MB
-    if (documentSize && Number(documentSize) > MAX_SIZE) {
-      const error = new Error('File size must not exceed 5MB.');
-      error.statusCode = 400;
-      throw error;
-    }
+    const validatedUpload = validateUploadedDataUrl(documentData, {
+      maxBytes: 5 * 1024 * 1024,
+      declaredMime: documentMimeType,
+    });
 
     const request = await TCDuplicateRequest.create({
       studentId: student._id,
       requestedBy: req.user._id,
       reason: String(reason).trim(),
-      status: 'approved', // Admin-initiated requests auto-approved
+      status: 'approved',
       reviewedBy: req.user._id,
       reviewedAt: new Date(),
-      documentData: documentData || '',
+      documentData: validatedUpload.dataUrl,
       documentName: documentName || '',
-      documentMimeType: documentMimeType || '',
-      documentSize: Number(documentSize || 0),
+      documentMimeType: validatedUpload.mimeType,
+      documentSize: validatedUpload.byteSize,
       ipAddress: getClientIp(req),
       userAgent: req.headers['user-agent'] || '',
     });
 
-    const populated = await TCDuplicateRequest.findById(request._id)
-      .populate('studentId', 'name studentId')
-      .populate('requestedBy', 'name email')
-      .lean();
-
     return sendSuccess(res, 201, 'Duplicate TC request created and approved', {
-      id: populated._id,
-      studentId: populated.studentId?._id,
-      studentName: populated.studentId?.name || '-',
-      studentCode: populated.studentId?.studentId || '-',
-      requestedById: populated.requestedBy?._id,
-      requestedByName: populated.requestedBy?.name || '-',
-      status: populated.status,
-      reason: populated.reason,
-      adminComment: populated.adminComment,
-      consumed: populated.consumed,
-      createdAt: populated.createdAt,
+      id: request._id,
+      studentId: student._id,
+      studentName: student.name || '-',
+      studentCode: student.studentId || '-',
+      requestedById: req.user._id,
+      requestedByName: req.user.name || '-',
+      status: request.status,
+      reason: request.reason,
+      adminComment: request.adminComment,
+      consumed: request.consumed,
+      createdAt: request.createdAt,
     });
   } catch (error) {
     return sendError(res, error);
@@ -575,35 +836,66 @@ const getDuplicateTCRequests = async (req, res) => {
   try {
     const { studentId, status } = req.query;
 
-    const filter = {};
-    if (studentId && isValidObjectId(studentId)) filter.studentId = studentId;
-    if (status) filter.status = status;
+    const match = {};
+    if (studentId && isValidObjectId(studentId)) {
+      match.studentId = new mongoose.Types.ObjectId(studentId);
+    }
+    if (status) {
+      match.status = status;
+    }
 
-    const requests = await TCDuplicateRequest.find(filter)
-      .populate('studentId', 'name studentId')
-      .populate('requestedBy', 'name email')
-      .populate('reviewedBy', 'name')
-      .sort({ createdAt: -1 })
-      .lean();
-
-    const formatted = requests.map((r) => ({
-      id: r._id,
-      studentId: r.studentId?._id,
-      studentName: r.studentId?.name || '-',
-      studentCode: r.studentId?.studentId || '-',
-      requestedById: r.requestedBy?._id,
-      requestedByName: r.requestedBy?.name || '-',
-      reviewedByName: r.reviewedBy?.name || '',
-      status: r.status,
-      reason: r.reason,
-      adminComment: r.adminComment,
-      consumed: r.consumed,
-      reviewedAt: r.reviewedAt,
-      createdAt: r.createdAt,
-      hasDocument: Boolean(r.documentData),
-      documentName: r.documentName,
-      duplicateTcNumber: r.duplicateTcNumber,
-    }));
+    const formatted = await TCDuplicateRequest.aggregate([
+      { $match: match },
+      { $sort: { createdAt: -1 } },
+      {
+        $lookup: {
+          from: 'students',
+          localField: 'studentId',
+          foreignField: '_id',
+          as: 'studentDoc',
+          pipeline: [{ $project: { name: 1, studentId: 1 } }],
+        },
+      },
+      {
+        $lookup: {
+          from: 'users',
+          localField: 'requestedBy',
+          foreignField: '_id',
+          as: 'reqUserDoc',
+          pipeline: [{ $project: { name: 1 } }],
+        },
+      },
+      {
+        $lookup: {
+          from: 'users',
+          localField: 'reviewedBy',
+          foreignField: '_id',
+          as: 'revUserDoc',
+          pipeline: [{ $project: { name: 1 } }],
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          id: '$_id',
+          studentId: '$studentId',
+          studentName: { $ifNull: [{ $arrayElemAt: ['$studentDoc.name', 0] }, '-'] },
+          studentCode: { $ifNull: [{ $arrayElemAt: ['$studentDoc.studentId', 0] }, '-'] },
+          requestedById: '$requestedBy',
+          requestedByName: { $ifNull: [{ $arrayElemAt: ['$reqUserDoc.name', 0] }, '-'] },
+          reviewedByName: { $ifNull: [{ $arrayElemAt: ['$revUserDoc.name', 0] }, ''] },
+          status: 1,
+          reason: 1,
+          adminComment: 1,
+          consumed: 1,
+          reviewedAt: 1,
+          createdAt: 1,
+          hasDocument: { $ne: [{ $ifNull: ['$documentData', ''] }, ''] },
+          documentName: 1,
+          duplicateTcNumber: 1,
+        },
+      },
+    ]);
 
     return sendSuccess(res, 200, 'Duplicate TC requests fetched', formatted);
   } catch (error) {
@@ -648,6 +940,7 @@ const reviewDuplicateTCRequest = async (req, res) => {
     await request.save();
 
     const populated = await TCDuplicateRequest.findById(request._id)
+      .select('-documentData')
       .populate('studentId', 'name studentId')
       .populate('requestedBy', 'name')
       .populate('reviewedBy', 'name')
@@ -711,49 +1004,50 @@ const getTCPrintLogs = async (req, res) => {
    FEE RECEIPT
    ============================================================ */
 
+const findFeeAndPayment = async (studentObjectId, paymentId) => {
+  const payment = paymentId
+    ? await Payment.findOne({ _id: paymentId, studentId: studentObjectId }).lean()
+    : await Payment.findOne({ studentId: studentObjectId }).sort({ date: -1, createdAt: -1 }).lean();
+
+  if (!payment) {
+    return { fee: null, payment: null };
+  }
+
+  // Always resolve the exact Fee ledger referenced by payment.feeId in multi-year mode;
+  // fall back to studentId solely for pre-Phase-1B legacy payments lacking feeId.
+  const feeSelect = '_id studentId academicYear obligationAcademicYear feeCategory totalAmount paidAmount dueAmount overpaidCredit status';
+  const fee = payment.feeId
+    ? await Fee.findById(payment.feeId).select(feeSelect).lean()
+    : await Fee.findOne({ studentId: studentObjectId }).select(feeSelect).lean();
+
+  return { fee, payment };
+};
+
 const getFeeReceipt = async (req, res) => {
   try {
     const { studentId } = req.params;
     const { paymentId } = req.query;
-    console.log(`[getFeeReceipt] Route entered — studentId: ${studentId}, paymentId: ${paymentId || 'latest'}`);
 
     const student = await findStudent(studentId);
     if (!student) {
       return res.status(404).json({ success: false, message: 'Student not found', data: null });
     }
-    console.log(`[getFeeReceipt] Student found: ${student.name} (${student._id})`);
 
-    const fee = await Fee.findOne({ studentId: student._id });
+    const { fee, payment } = await findFeeAndPayment(student._id, paymentId);
+
     if (!fee) {
       return res.status(404).json({ success: false, message: 'Fee record not found', data: null });
-    }
-    console.log(`[getFeeReceipt] Fee record found: ${fee._id}`);
-
-    let payment = null;
-
-    if (paymentId) {
-      payment = await Payment.findOne({ _id: paymentId, studentId: student._id });
-    } else {
-      payment = await Payment.findOne({ studentId: student._id }).sort({ date: -1, createdAt: -1 });
     }
 
     if (!payment) {
       return res.status(404).json({ success: false, message: 'Payment not found', data: null });
     }
-    console.log(`[getFeeReceipt] Payment found: ${payment._id}, amount: ${payment.amount}`);
 
-    console.log('[getFeeReceipt] Starting PDF generation...');
     const pdfBuffer = await generateFeeReceipt(student, payment, fee);
-    console.log(`[getFeeReceipt] PDF generated successfully (${pdfBuffer.length} bytes), sending response`);
-
     return sendPdfResponse(res, pdfBuffer, `fee-receipt-${student.studentId}.pdf`);
   } catch (error) {
     console.error('[getFeeReceipt] Receipt generation error:', error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
-    });
+    return sendError(res, error);
   }
 };
 
@@ -767,17 +1061,10 @@ const getFeeReceiptHtml = async (req, res) => {
       return res.status(200).send(noDataHtml('Student Not Found', 'The selected student could not be found in the system.'));
     }
 
-    const fee = await Fee.findOne({ studentId: student._id });
+    const { fee, payment } = await findFeeAndPayment(student._id, paymentId);
+
     if (!fee) {
       return res.status(200).send(noDataHtml('No Fee Record', `No fee structure has been created for ${student.name || 'this student'} yet. Please set up fees first.`));
-    }
-
-    let payment = null;
-
-    if (paymentId) {
-      payment = await Payment.findOne({ _id: paymentId, studentId: student._id });
-    } else {
-      payment = await Payment.findOne({ studentId: student._id }).sort({ date: -1, createdAt: -1 });
     }
 
     if (!payment) {
@@ -785,6 +1072,7 @@ const getFeeReceiptHtml = async (req, res) => {
     }
 
     const html = generateFeeReceiptHtml(student, payment, fee);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.status(200).send(html);
   } catch (error) {
     console.error('[getFeeReceiptHtml] Receipt HTML generation error:', error);
@@ -801,6 +1089,7 @@ const getAdmissionFormHtml = async (req, res) => {
     }
 
     const html = generateAdmissionFormHtml(student);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.status(200).send(html);
   } catch (error) {
     return res.status(200).send(noDataHtml('Error', `An error occurred while generating the admission form: ${error.message}`));
@@ -809,11 +1098,13 @@ const getAdmissionFormHtml = async (req, res) => {
 
 module.exports = {
   getDocumentRecords,
+  getDocumentFile,
   createDocumentRecord,
   deleteDocumentRecord,
   getBonafide,
   getTC,
   getTCStatus,
+  getBulkTCStatuses,
   getTCHtml,
   getDuplicateTCHtml,
   createDuplicateTCRequest,

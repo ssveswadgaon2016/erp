@@ -23,7 +23,7 @@ const markSchema = new mongoose.Schema(
     },
     section: {
       type: String,
-      required: true,
+      default: '',
       trim: true,
       index: true,
     },

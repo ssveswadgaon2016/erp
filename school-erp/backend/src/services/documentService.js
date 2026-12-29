@@ -1,20 +1,92 @@
-const puppeteer = require('puppeteer');
 const fs = require('fs');
 const path = require('path');
 
-const SCHOOL_NAME = process.env.SCHOOL_NAME || 'School ERP Public School';
-const SCHOOL_ADDRESS = process.env.SCHOOL_ADDRESS || '123 Education Street, City, State';
+const TEMPLATES_DIR = path.join(__dirname, '..', 'templates');
+const DEFAULT_LOGO_PATHS = [
+  path.join(__dirname, '..', 'assets', 'logo.png'),     // optimized backend asset
+  path.join(__dirname, '..', 'templates', 'logo.png'),  // templates dir override
+  path.join(__dirname, '..', '..', 'logo.png'),         // backend root
+  path.join(__dirname, '..', '..', '..', 'logo.png'),   // project root fallback
+];
+
+const PDF_CONCURRENCY = Math.max(1, Number(process.env.PDF_CONCURRENCY || 1));
+
+const templateCache = new Map();
+let cachedLogoState = { resolved: false, path: null, dataUri: '' };
+
+let puppeteerLoader = () => require('puppeteer');
+let browserPromise = null;
+let activePdfJobs = 0;
+const pdfWaitQueue = [];
 
 /**
- * Read a template file with existence validation.
- * Throws a descriptive error if the file is missing (instead of a cryptic ENOENT).
+ * Resolve and cache a static HTML template in memory to eliminate repeated
+ * synchronous disk I/O on the request path.
  */
 const readTemplateFile = (templatePath) => {
+  if (templateCache.has(templatePath)) {
+    return templateCache.get(templatePath);
+  }
+
   if (!fs.existsSync(templatePath)) {
     throw new Error(`Template not found: ${templatePath}`);
   }
-  return fs.readFileSync(templatePath, 'utf-8');
+
+  const content = fs.readFileSync(templatePath, 'utf-8');
+  templateCache.set(templatePath, content);
+  return content;
 };
+
+/**
+ * Load and cache the optimized school logo as a Base64 data URI once per process.
+ * Returns an empty string if no logo asset is available.
+ */
+const getLogoBase64 = () => {
+  if (cachedLogoState.resolved) {
+    return cachedLogoState.dataUri;
+  }
+
+  try {
+    const candidatePaths = process.env.SCHOOL_LOGO_PATH
+      ? [process.env.SCHOOL_LOGO_PATH]
+      : DEFAULT_LOGO_PATHS;
+
+    for (const logoPath of candidatePaths) {
+      if (logoPath && fs.existsSync(logoPath)) {
+        const logoBuffer = fs.readFileSync(logoPath);
+        const ext = path.extname(logoPath).toLowerCase();
+        const mime = ext === '.jpg' || ext === '.jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.svg'
+              ? 'image/svg+xml'
+              : 'image/png';
+        const dataUri = `data:${mime};base64,${logoBuffer.toString('base64')}`;
+        cachedLogoState = { resolved: true, path: logoPath, dataUri };
+        return dataUri;
+      }
+    }
+  } catch {
+    // Fall through cleanly to empty logo fallback.
+  }
+
+  cachedLogoState = { resolved: true, path: null, dataUri: '' };
+  return '';
+};
+
+const clearDocumentCaches = () => {
+  templateCache.clear();
+  cachedLogoState = { resolved: false, path: null, dataUri: '' };
+};
+
+const getDocumentCacheStats = () => ({
+  templateCount: templateCache.size,
+  cachedTemplates: Array.from(templateCache.keys()),
+  logoCached: cachedLogoState.resolved,
+  logoPath: cachedLogoState.path,
+  logoDataUriLength: cachedLogoState.dataUri.length,
+});
 
 const escapeHtml = (value) =>
   String(value ?? '')
@@ -38,154 +110,72 @@ const formatDate = (value) => {
   }).format(date);
 };
 
-const formatCurrency = (value) =>
-  new Intl.NumberFormat('en-IN', {
-    style: 'currency',
-    currency: 'INR',
-    maximumFractionDigits: 2,
-  }).format(Number(value || 0));
+const resolveLogoConditional = (html, logoBase64) => {
+  if (logoBase64) {
+    html = html.replace(/\{\{#logo_base64\}\}([\s\S]*?)\{\{\/logo_base64\}\}/g, '$1');
+    html = html.replace(/\{\{\^logo_base64\}\}[\s\S]*?\{\{\/logo_base64\}\}/g, '');
+  } else {
+    html = html.replace(/\{\{#logo_base64\}\}[\s\S]*?\{\{\/logo_base64\}\}/g, '');
+    html = html.replace(/\{\{\^logo_base64\}\}([\s\S]*?)\{\{\/logo_base64\}\}/g, '$1');
+  }
+  return html;
+};
 
-const wrapTemplate = (documentTitle, bodyHtml) => `
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(documentTitle)}</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 32px;
-      font-family: Arial, Helvetica, sans-serif;
-      color: #1f2937;
-      background: #f8fafc;
-    }
-    .page {
-      background: #ffffff;
-      border: 1px solid #d1d5db;
-      border-radius: 12px;
-      padding: 28px;
-    }
-    .header {
-      display: grid;
-      grid-template-columns: 72px 1fr;
-      gap: 16px;
-      align-items: center;
-      border-bottom: 2px solid #111827;
-      padding-bottom: 14px;
-      margin-bottom: 20px;
-    }
-    .logo {
-      height: 72px;
-      border: 2px dashed #9ca3af;
-      border-radius: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 12px;
-      color: #6b7280;
-    }
-    .school-name {
-      margin: 0;
-      font-size: 24px;
-      font-weight: 700;
-    }
-    .school-address {
-      margin: 4px 0 0;
-      color: #4b5563;
-      font-size: 13px;
-    }
-    .doc-title {
-      text-align: center;
-      margin: 0 0 18px;
-      font-size: 18px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-    }
-    .meta {
-      text-align: right;
-      color: #6b7280;
-      font-size: 12px;
-      margin-bottom: 12px;
-    }
-    .section-title {
-      margin: 16px 0 8px;
-      font-weight: 700;
-      font-size: 14px;
-      color: #111827;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-    }
-    td {
-      border: 1px solid #e5e7eb;
-      padding: 9px 10px;
-      font-size: 13px;
-      vertical-align: top;
-    }
-    .key {
-      width: 34%;
-      background: #f9fafb;
-      font-weight: 700;
-    }
-    .footer {
-      margin-top: 30px;
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 16px;
-      align-items: end;
-    }
-    .placeholder {
-      border-top: 1px solid #9ca3af;
-      padding-top: 6px;
-      font-size: 12px;
-      color: #4b5563;
-      text-align: center;
-    }
-    .qr {
-      border: 2px dashed #9ca3af;
-      height: 66px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 6px;
-      font-size: 11px;
-      color: #6b7280;
-    }
-    .status-paid { color: #166534; font-weight: 700; }
-    .status-partial { color: #92400e; font-weight: 700; }
-    .status-unpaid { color: #991b1b; font-weight: 700; }
-  </style>
-</head>
-<body>
-  <div class="page">
-    <div class="header">
-      <div class="logo">Logo</div>
-      <div>
-        <h1 class="school-name">${escapeHtml(SCHOOL_NAME)}</h1>
-        <p class="school-address">${escapeHtml(SCHOOL_ADDRESS)}</p>
-      </div>
-    </div>
-    ${bodyHtml}
-  </div>
-</body>
-</html>
-`;
+/**
+ * Render an HTML template in a single token-substitution pass after resolving
+ * logo conditionals and optional block replacements.
+ */
+const renderTemplate = (templatePath, placeholders, preTransform = null) => {
+  let html = readTemplateFile(templatePath);
+  const logoBase64 = getLogoBase64();
 
-const studentDetailsRows = (student) => `
-  <tr><td class="key">Student ID</td><td>${escapeHtml(student.studentId)}</td></tr>
-  <tr><td class="key">Name</td><td>${escapeHtml(student.name)}</td></tr>
-  <tr><td class="key">Class</td><td>${escapeHtml(student.academic?.class)}</td></tr>
-  <tr><td class="key">Section</td><td>${escapeHtml(student.academic?.section)}</td></tr>
+  html = resolveLogoConditional(html, logoBase64);
+  if (typeof preTransform === 'function') {
+    html = preTransform(html);
+  }
 
-  <tr><td class="key">Date of Birth</td><td>${escapeHtml(formatDate(student.dob))}</td></tr>
-`;
+  return html.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_, key) => {
+    if (key === 'logo_base64') {
+      return logoBase64;
+    }
+    if (Object.prototype.hasOwnProperty.call(placeholders, key)) {
+      return escapeHtml(placeholders[key]);
+    }
+    return '';
+  });
+};
 
-const renderPdf = async (html, pdfOptions = {}) => {
-  console.log('[renderPdf] Launching Chromium browser...');
+const withPdfSlot = async (task) => {
+  if (activePdfJobs >= PDF_CONCURRENCY) {
+    await new Promise((resolve) => pdfWaitQueue.push(resolve));
+  }
 
+  activePdfJobs += 1;
+  try {
+    return await task();
+  } finally {
+    activePdfJobs -= 1;
+    const next = pdfWaitQueue.shift();
+    if (next) {
+      next();
+    }
+  }
+};
+
+const getPdfBrowser = async () => {
+  if (browserPromise) {
+    try {
+      const existing = await browserPromise;
+      if (existing && existing.connected !== false) {
+        return existing;
+      }
+    } catch {
+      // Previous launch failed; reset and relaunch cleanly.
+    }
+    browserPromise = null;
+  }
+
+  const puppeteer = puppeteerLoader();
   const launchOptions = {
     headless: 'new',
     args: [
@@ -193,62 +183,96 @@ const renderPdf = async (html, pdfOptions = {}) => {
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
       '--disable-gpu',
-      '--single-process',
     ],
   };
 
-  // Use system-installed Chromium when available (Render / Docker)
   if (process.env.PUPPETEER_EXECUTABLE_PATH) {
     launchOptions.executablePath = process.env.PUPPETEER_EXECUTABLE_PATH;
-    console.log(`[renderPdf] Using custom executablePath: ${launchOptions.executablePath}`);
   }
 
-  let browser;
+  browserPromise = puppeteer.launch(launchOptions).then((browser) => {
+    if (browser && typeof browser.once === 'function') {
+      browser.once('disconnected', () => {
+        browserPromise = null;
+      });
+    }
+    return browser;
+  }).catch((err) => {
+    browserPromise = null;
+    throw new Error(`PDF generation failed — could not launch browser: ${err.message}`);
+  });
+
+  return browserPromise;
+};
+
+const closePdfBrowser = async () => {
+  if (!browserPromise) return;
+  const currentPromise = browserPromise;
+  browserPromise = null;
   try {
-    browser = await puppeteer.launch(launchOptions);
-  } catch (launchError) {
-    console.error('[renderPdf] Failed to launch Chromium:', launchError.message);
-    throw new Error(`PDF generation failed — could not launch browser: ${launchError.message}`);
-  }
-
-  try {
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'networkidle0' });
-
-    console.log('[renderPdf] Generating PDF...');
-    const pdfBuffer = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      margin: {
-        top: '14mm',
-        right: '12mm',
-        bottom: '14mm',
-        left: '12mm',
-      },
-      ...pdfOptions,
-    });
-
-    console.log(`[renderPdf] PDF generated successfully (${pdfBuffer.length} bytes)`);
-    return pdfBuffer;
-  } finally {
-    await browser.close();
+    const browser = await currentPromise;
+    if (browser && typeof browser.close === 'function') {
+      await browser.close();
+    }
+  } catch {
+    // Ignore close errors during shutdown.
   }
 };
 
-const generateBonafideHtml = async (student) => {
-  console.log('[generateBonafideHtml] Loading bonafide template...');
-  const templatePath = path.join(__dirname, '../templates/bonafide_certificate.html');
-  let html = readTemplateFile(templatePath);
+const _setPuppeteerLoader = (loader) => {
+  puppeteerLoader = typeof loader === 'function' ? loader : () => require('puppeteer');
+};
 
-  const logoBase64 = getLogoBase64();
-  html = resolveLogoConditional(html, logoBase64);
-  html = html.replace(/\{\{logo_base64\}\}/g, logoBase64);
+const renderPdf = async (html, pdfOptions = {}) => {
+  return withPdfSlot(async () => {
+    const browser = await getPdfBrowser();
+    const page = await browser.newPage();
 
+    try {
+      // Suppress browser auto-print scripts (e.g. fee receipt window.onload = window.print)
+      // that otherwise collide with CDP Page.printToPDF ("Page is already being printed").
+      if (typeof page.evaluateOnNewDocument === 'function') {
+        await page.evaluateOnNewDocument(() => {
+          window.print = () => {};
+        });
+      }
+      const sanitizedHtml = String(html || '').replace(/window\.print\s*\(\s*\)\s*;?/g, '/* print disabled for pdf */');
+      await page.setContent(sanitizedHtml, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      return await page.pdf({
+        format: 'A4',
+        printBackground: true,
+        margin: {
+          top: '14mm',
+          right: '12mm',
+          bottom: '14mm',
+          left: '12mm',
+        },
+        ...pdfOptions,
+      });
+    } catch (err) {
+      // If the browser crashed mid-render, drop singleton so next request relaunches.
+      if (browser.connected === false) {
+        browserPromise = null;
+      }
+      throw err;
+    } finally {
+      await page.close().catch(() => {});
+    }
+  });
+};
 
-  let academicYear = new Date().getFullYear() + '-' + (new Date().getFullYear() + 1);
-  if (student.academic && student.academic.admissionDate) {
+const generateBonafideHtml = async (student, options = {}) => {
+  const templatePath = path.join(TEMPLATES_DIR, 'bonafide_certificate.html');
+
+  let academicYear = options.activeAcademicYear ? String(options.activeAcademicYear).trim() : '';
+  if (!academicYear && student.academic && student.academic.admissionDate) {
     const startYear = new Date(student.academic.admissionDate).getFullYear();
-    academicYear = `${startYear}-${startYear + 1}`;
+    if (!Number.isNaN(startYear)) {
+      academicYear = `${startYear}-${startYear + 1}`;
+    }
+  }
+  if (!academicYear) {
+    academicYear = `${new Date().getFullYear()}-${new Date().getFullYear() + 1}`;
   }
 
   const dob = new Date(student.dob);
@@ -256,23 +280,18 @@ const generateBonafideHtml = async (student) => {
   const dobMm = !Number.isNaN(dob.getTime()) ? String(dob.getMonth() + 1).padStart(2, '0') : '';
   const dobYyyy = !Number.isNaN(dob.getTime()) ? String(dob.getFullYear()) : '';
   const issueDate = new Date().toLocaleDateString('en-GB');
+  const fullStudentName = [student.name, student.surname].filter(Boolean).join(' ').trim();
 
-  const replacements = {
-    '{{student_name}}': escapeHtml(student.name),
-    '{{academic_year}}': escapeHtml(academicYear),
-    '{{class}}': escapeHtml(student.academic?.class || ''),
-    '{{dob_dd}}': escapeHtml(dobDd),
-    '{{dob_mm}}': escapeHtml(dobMm),
-    '{{dob_yyyy}}': escapeHtml(dobYyyy),
-    '{{issue_date}}': escapeHtml(issueDate),
-    '{{gr_no}}': escapeHtml(student.generalRegisterNumber || ''),
-  };
-
-  for (const [key, value] of Object.entries(replacements)) {
-    html = html.replace(new RegExp(key, 'g'), value);
-  }
-
-  return html;
+  return renderTemplate(templatePath, {
+    student_name: fullStudentName,
+    academic_year: academicYear,
+    class: student.academic?.class || '',
+    dob_dd: dobDd,
+    dob_mm: dobMm,
+    dob_yyyy: dobYyyy,
+    issue_date: issueDate,
+    gr_no: student.generalRegisterNumber || '',
+  });
 };
 
 const dateToWords = (value) => {
@@ -312,27 +331,29 @@ const buildTcPlaceholders = (student, extras = {}) => {
   const now = new Date();
   const currentYear = now.getFullYear();
 
-  // Determine DOB: default to student.dob, or use custom override if provided
   const dobVal = extras.dob || student.dob;
   const dobFormatted = formatDate(dobVal);
   const dobInWords = dateToWords(dobVal);
 
-  // Format custom dates if they are passed in YYYY-MM-DD format
   const formatCustomDate = (dateVal) => {
     if (!dateVal) return '-';
-    // If it's already in a formatted string (like "15 Aug 2015"), don't format it again
-    if (String(dateVal).includes(' ') && String(dateVal).split(' ').length >= 2) {
-      return dateVal;
+    if (dateVal instanceof Date) {
+      return formatDate(dateVal);
     }
-    return formatDate(dateVal);
+    const str = String(dateVal).trim();
+    if (/GMT|\d{4}-\d{2}-\d{2}|^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{4}/.test(str)) {
+      return formatDate(str);
+    }
+    if (str.includes(' ') && str.split(/\s+/).length >= 2) {
+      return str;
+    }
+    return formatDate(str);
   };
 
-  // Build full_name: combine surname + name, or just name
   const surname = student.surname || '';
   const studentName = student.name || '';
   const computedFullName = surname ? `${surname} ${studentName}`.trim() : studentName;
 
-  // Filter extras: only keep non-empty string values to prevent empty overrides wiping defaults
   const safeExtras = Object.fromEntries(
     Object.entries(extras).filter(([, v]) => v !== undefined && v !== null && v !== '')
   );
@@ -341,12 +362,10 @@ const buildTcPlaceholders = (student, extras = {}) => {
     register_no: student.generalRegisterNumber || '',
     roll_no: '',
     year: String(currentYear),
-    // New identity fields
     full_name: computedFullName,
     aadhaar_no: student.aadhaarNumber || '',
     pen_no: student.penNumber || '',
     udise_no: process.env.SCHOOL_UDISE_NO || '',
-    // Legacy fields kept for backward compatibility
     surname: student.surname || (student.name ? student.name.split(' ').pop() : ''),
     student_name: student.name || '',
     father_name: student.parent?.fatherName || '',
@@ -371,11 +390,9 @@ const buildTcPlaceholders = (student, extras = {}) => {
     issue_date: formatCustomDate(extras.issue_date || now),
     tc_number: '',
     verification_code: '',
-    // Override with safe (non-empty) extras last
     ...safeExtras,
   };
 
-  // Ensure date overrides are always properly formatted
   if (safeExtras.dob) {
     placeholders.dob = formatCustomDate(safeExtras.dob);
     placeholders.dob_in_words = dateToWords(safeExtras.dob);
@@ -393,67 +410,28 @@ const buildTcPlaceholders = (student, extras = {}) => {
   return placeholders;
 };
 
-const resolveLogoConditional = (html, logoBase64) => {
-  if (logoBase64) {
-    // {{#logo_base64}}...{{/logo_base64}} → keep inner content
-    html = html.replace(/\{\{#logo_base64\}\}([\s\S]*?)\{\{\/logo_base64\}\}/g, '$1');
-    // {{^logo_base64}}...{{/logo_base64}} → remove fallback
-    html = html.replace(/\{\{\^logo_base64\}\}[\s\S]*?\{\{\/logo_base64\}\}/g, '');
-  } else {
-    // {{#logo_base64}}...{{/logo_base64}} → remove logo block
-    html = html.replace(/\{\{#logo_base64\}\}[\s\S]*?\{\{\/logo_base64\}\}/g, '');
-    // {{^logo_base64}}...{{/logo_base64}} → keep fallback
-    html = html.replace(/\{\{\^logo_base64\}\}([\s\S]*?)\{\{\/logo_base64\}\}/g, '$1');
-  }
-  return html;
-};
-
-const fillTcTemplate = (templatePath, placeholders) => {
-  let html = readTemplateFile(templatePath);
-
-  // 1. Embed logo directly (raw — not HTML-escaped)
-  const logoBase64 = getLogoBase64();
-  html = resolveLogoConditional(html, logoBase64);
-  html = html.replace(/\{\{logo_base64\}\}/g, logoBase64);
-
-  // 2. Fill all other placeholders with HTML-escaped values
-  for (const [key, value] of Object.entries(placeholders)) {
-    html = html.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), escapeHtml(value));
-  }
-
-  return html;
-};
-
 const generateTC = async (student, extras = {}) => {
-  console.log('[generateTC] Loading TC template...');
-  const templatePath = path.join(__dirname, '..', 'templates', 'tc_template.html');
-  const placeholders = buildTcPlaceholders(student, extras);
-  const html = fillTcTemplate(templatePath, placeholders);
-
+  const html = generateTCHtml(student, extras);
   return renderPdf(html, {
     margin: { top: '0', right: '0', bottom: '0', left: '0' },
   });
 };
 
-// Returns HTML string for print-window approach (no PDF)
 const generateTCHtml = (student, extras = {}) => {
-  console.log('[generateTCHtml] Loading TC template...');
-  const templatePath = path.join(__dirname, '..', 'templates', 'tc_template.html');
+  const templatePath = path.join(TEMPLATES_DIR, 'tc_template.html');
   const placeholders = buildTcPlaceholders(student, extras);
-  return fillTcTemplate(templatePath, placeholders);
+  return renderTemplate(templatePath, placeholders);
 };
 
-// Returns HTML string for duplicate TC print-window
 const generateDuplicateTCHtml = (student, duplicateRequest, extras = {}) => {
-  console.log('[generateDuplicateTCHtml] Loading duplicate TC template...');
-  const templatePath = path.join(__dirname, '..', 'templates', 'tc_template_duplicate.html');
+  const templatePath = path.join(TEMPLATES_DIR, 'tc_template_duplicate.html');
   const now = new Date();
   const placeholders = buildTcPlaceholders(student, {
     duplicate_tc_number: duplicateRequest.duplicateTcNumber || '',
     duplicate_issue_date: formatDate(now),
     ...extras,
   });
-  return fillTcTemplate(templatePath, placeholders);
+  return renderTemplate(templatePath, placeholders);
 };
 
 const numberToWords = (num) => {
@@ -472,7 +450,6 @@ const numberToWords = (num) => {
     return `${ones[Math.floor(n / 100)]} Hundred ${convertChunk(n % 100)}`.trim();
   };
 
-  // Indian numbering: Crore, Lakh, Thousand, Hundred
   const parts = [];
   let remaining = safeNum;
 
@@ -502,45 +479,38 @@ const splitRsPs = (amount) => {
   return { rs: String(rs), ps: String(ps).padStart(2, '0') };
 };
 
-const getLogoBase64 = () => {
-  try {
-    // Try multiple possible logo locations
-    const possiblePaths = [
-      path.join(__dirname, '..', '..', '..', 'logo.png'),     // project root
-      path.join(__dirname, '..', 'templates', 'logo.png'),    // templates dir
-      path.join(__dirname, '..', '..', 'logo.png'),           // backend root
-    ];
-
-    for (const logoPath of possiblePaths) {
-      if (fs.existsSync(logoPath)) {
-        const logoBuffer = fs.readFileSync(logoPath);
-        return `data:image/png;base64,${logoBuffer.toString('base64')}`;
-      }
-    }
-
-    return '';
-  } catch {
-    return '';
-  }
-};
-
 const generateFeeReceiptHtml = (student = {}, payment = {}, fee = {}) => {
-  console.log('[generateFeeReceiptHtml] Starting fee receipt HTML generation...');
-  const templatePath = path.join(__dirname, '..', 'templates', 'fee_receipt_template.html');
-  let html = readTemplateFile(templatePath);
-  console.log('[generateFeeReceipt] Template loaded successfully');
+  const templatePath = path.join(TEMPLATES_DIR, 'fee_receipt_template.html');
 
   const now = new Date();
-  const currentYear = now.getFullYear();
-  const paymentAmount = splitRsPs(payment?.amount);
+  const snap =
+    payment?.snapshot && (payment.snapshot.studentName || payment.snapshot.capturedAt)
+      ? payment.snapshot
+      : null;
 
-  // Inject logo directly (raw, not HTML-escaped) before processing other placeholders
-  const logoBase64 = getLogoBase64();
-  html = resolveLogoConditional(html, logoBase64);
-  html = html.replace(/\{\{logo_base64\}\}/g, logoBase64);
+  const isReversed = String(payment?.status || '').trim().toLowerCase() === 'reversed';
+  const isInactiveSettlement = Boolean(
+    snap?.isInactiveSettlement || payment?.isInactiveSettlement
+  );
+  const feeCategory = String(snap?.feeCategory || payment?.feeCategory || fee?.feeCategory || 'current_year')
+    .trim()
+    .toLowerCase();
+  const obligationYear =
+    snap?.obligationAcademicYear ||
+    payment?.obligationAcademicYear ||
+    payment?.academicYear ||
+    fee?.obligationAcademicYear ||
+    fee?.academicYear ||
+    '';
+  const collectionYear =
+    snap?.collectionAcademicYear ||
+    payment?.collectionAcademicYear ||
+    obligationYear;
 
-  const breakdown = payment?.breakdown || {};
-  const getFeeVal = (key) => breakdown[key] ? splitRsPs(breakdown[key]) : { rs: '-', ps: '-' };
+  const displayAmount = snap?.amount ?? payment?.amount;
+  const paymentAmount = splitRsPs(displayAmount);
+  const breakdown = snap?.breakdown || payment?.breakdown || {};
+  const getFeeVal = (key) => (breakdown[key] ? splitRsPs(breakdown[key]) : { rs: '-', ps: '-' });
 
   const admission = getFeeVal('admission');
   const bdf = getFeeVal('bdf');
@@ -557,27 +527,55 @@ const generateFeeReceiptHtml = (student = {}, payment = {}, fee = {}) => {
   const late = getFeeVal('late');
   const discount = getFeeVal('discount');
 
-  // Build all other placeholders (these ARE escaped to prevent injection)
+  const studentName = snap
+    ? snap.studentName || ''
+    : [student?.name, student?.surname].filter(Boolean).join(' ');
+  const className = snap ? snap.className || '' : student?.academic?.class || '';
+  const division = snap ? snap.section || '' : student?.academic?.section || '';
+  const grNo = snap ? snap.grNo || '' : student?.generalRegisterNumber || '';
+  const rollNo = snap
+    ? snap.rollNumber !== null && snap.rollNumber !== undefined
+      ? String(snap.rollNumber)
+      : ''
+    : student?.academic?.rollNumber !== null && student?.academic?.rollNumber !== undefined
+      ? String(student.academic.rollNumber)
+      : '';
+  const fatherName = snap ? snap.fatherName || '' : student?.parent?.fatherName || '';
+  const paymentModeBase = String(snap?.mode || payment?.mode || '').toUpperCase();
+  const paymentModeDisplay = isReversed ? `${paymentModeBase} (REVERSED)` : paymentModeBase;
+
+  let academicYearDisplay = obligationYear || 'Legacy (Year Unset)';
+  if (feeCategory === 'old_dues') {
+    academicYearDisplay = collectionYear && collectionYear !== obligationYear
+      ? `${obligationYear} (Old Dues; Coll. ${collectionYear})`
+      : `${obligationYear} (Old Dues)`;
+  }
+  if (isInactiveSettlement) {
+    academicYearDisplay = `${academicYearDisplay} [Historical Settlement]`;
+  }
+
+  let documentTitlePrefix = feeCategory === 'old_dues' ? 'Old Fees Receipt' : 'Fee Receipt';
+  if (isInactiveSettlement) documentTitlePrefix = `${documentTitlePrefix} [Historical Settlement]`;
+  if (isReversed) documentTitlePrefix = `[REVERSED] ${documentTitlePrefix}`;
+  if (!snap) documentTitlePrefix = `${documentTitlePrefix} (Legacy Reprint)`;
+
   const placeholders = {
-    document_title: `Fee Receipt - ${[student?.name, student?.surname].filter(Boolean).join(' ')}`,
-    // Receipt metadata
-    receipt_no: String(payment?.receiptNo || payment?._id || ''),
-    academic_year: `${currentYear}-${currentYear + 1}`,
-    date: formatDate(payment?.date || now),
-    payment_mode: String(payment?.mode || '').toUpperCase(),
+    document_title: `${documentTitlePrefix} - ${studentName}`,
+    receipt_no: String(snap?.receiptNo ?? payment?.receiptNo ?? payment?._id ?? ''),
+    academic_year: academicYearDisplay,
+    date: formatDate(snap?.paymentDate || payment?.date || now),
+    payment_mode: paymentModeDisplay,
     transaction_id: String(payment?._id || ''),
     lp_no: '',
     cashier_name: '',
 
-    // Student info
-    student_name: [student?.name, student?.surname].filter(Boolean).join(' '),
-    class: student?.academic?.class || '',
-    division: student?.academic?.section || '',
-    gr_no: student?.generalRegisterNumber || '',
-    roll_no: '',
-    father_name: student?.parent?.fatherName || '',
+    student_name: studentName,
+    class: className,
+    division,
+    gr_no: grNo,
+    roll_no: rollNo,
+    father_name: fatherName,
 
-    // Individual fee items (from breakdown)
     admission_fee: admission.rs, admission_fee_ps: admission.ps,
     bdf_fee: bdf.rs, bdf_fee_ps: bdf.ps,
     tuition_fee: tuition.rs, tuition_fee_ps: tuition.ps,
@@ -591,44 +589,26 @@ const generateFeeReceiptHtml = (student = {}, payment = {}, fee = {}) => {
     misc_fee: misc.rs, misc_fee_ps: misc.ps,
     other_fee: other.rs, other_fee_ps: other.ps,
 
-    // Totals
     late_fee: late.rs, late_fee_ps: late.ps,
     discount: discount.rs, discount_ps: discount.ps,
     total_amount: paymentAmount.rs,
     total_amount_ps: paymentAmount.ps,
-    amount_in_words: `Rupees ${numberToWords(Math.floor(Number(payment?.amount) || 0))} Only`,
+    amount_in_words: `Rupees ${numberToWords(Math.floor(Number(displayAmount) || 0))} Only`,
   };
 
-  for (const [key, value] of Object.entries(placeholders)) {
-    html = html.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), escapeHtml(value));
-  }
-
-  return html;
+  return renderTemplate(templatePath, placeholders);
 };
 
 const generateFeeReceipt = async (student = {}, payment = {}, fee = {}) => {
   const html = generateFeeReceiptHtml(student, payment, fee);
-
-  // Use zero margins since the template handles its own A4 layout
-  console.log('[generateFeeReceipt] Sending HTML to PDF renderer...');
-  const pdfBuffer = await renderPdf(html, {
+  return renderPdf(html, {
     margin: { top: '0', right: '0', bottom: '0', left: '0' },
   });
-  console.log('[generateFeeReceipt] Fee receipt PDF generated successfully');
-  return pdfBuffer;
 };
 
 const generateAdmissionFormHtml = (student) => {
-  console.log('[generateAdmissionFormHtml] Loading admission form template...');
-  const templatePath = path.join(__dirname, '..', 'templates', 'admission_form.html');
-  let html = readTemplateFile(templatePath);
+  const templatePath = path.join(TEMPLATES_DIR, 'admission_form.html');
 
-  const logoBase64 = getLogoBase64();
-  html = resolveLogoConditional(html, logoBase64);
-  html = html.replace(/\{\{logo_base64\}\}/g, logoBase64);
-
-
-  // 1. Process Names & Letter Character Boxes
   const nameParts = (student.name || '').trim().split(/\s+/);
   const student_surname = student.surname || (nameParts.length > 1 ? nameParts[nameParts.length - 1] : '');
   const student_first_name = student.surname ? student.name : (nameParts[0] || '');
@@ -639,7 +619,9 @@ const generateAdmissionFormHtml = (student) => {
   const fatherNamePadded = padName(student.parent?.fatherName);
   const motherNamePadded = padName(student.parent?.motherName);
 
-  const admissionYear = student.academic?.admissionDate ? new Date(student.academic.admissionDate).getFullYear() : new Date().getFullYear();
+  const admissionYear = student.academic?.admissionDate
+    ? new Date(student.academic.admissionDate).getFullYear()
+    : new Date().getFullYear();
 
   const placeholders = {
     student_first_name: student_first_name.toUpperCase(),
@@ -669,8 +651,6 @@ const generateAdmissionFormHtml = (student) => {
     term_to: String(admissionYear + 1).slice(-2),
   };
 
-
-  // Add individual letter boxes for s, f, fn, mn
   for (let i = 0; i < 15; i++) {
     placeholders[`s${i + 1}`] = surnamePadded[i] || ' ';
     placeholders[`f${i + 1}`] = firstNamePadded[i] || ' ';
@@ -678,7 +658,6 @@ const generateAdmissionFormHtml = (student) => {
     placeholders[`mn${i + 1}`] = motherNamePadded[i] || ' ';
   }
 
-  // 2. Form & Registration number boxes (8-digit padding)
   const formNumMatch = (student.studentId || '').match(/-(\d+)$/);
   const formNum = formNumMatch ? parseInt(formNumMatch[1], 10).toString() : '1';
   const formIdPadded = formNum.padStart(8, '0').slice(-8);
@@ -691,7 +670,6 @@ const generateAdmissionFormHtml = (student) => {
     placeholders[`reg_no_${i + 1}`] = regIdPadded[i] || ' ';
   }
 
-  // 3. DOB splits
   const dobDate = student.dob ? new Date(student.dob) : new Date();
   const dayStr = String(dobDate.getDate()).padStart(2, '0');
   const monthStr = String(dobDate.getMonth() + 1).padStart(2, '0');
@@ -706,17 +684,14 @@ const generateAdmissionFormHtml = (student) => {
   placeholders.dob_year_3 = yearStr[2];
   placeholders.dob_year_4 = yearStr[3];
 
-  // 4. Address
   const address = student.address || '';
   placeholders.residential_address = address;
   placeholders.residential_address_1 = address.slice(0, 30);
   placeholders.residential_address_2 = address.slice(30, 60);
   placeholders.residential_address_3 = address.slice(60, 90);
 
-  // 5. Replace previous_schools loop block
-  let previousSchoolsHtml = '';
-  if (student.previousSchool) {
-    previousSchoolsHtml = `
+  const previousSchoolsHtml = student.previousSchool
+    ? `
       <tr>
         <td class="tc-y">-</td>
         <td class="tc-s">${escapeHtml(student.previousSchool)}</td>
@@ -729,9 +704,8 @@ const generateAdmissionFormHtml = (student) => {
         <td class="tc-c"></td>
         <td class="tc-m"></td>
       </tr>
-    `;
-  } else {
-    previousSchoolsHtml = `
+    `
+    : `
       <tr>
         <td class="tc-y"></td>
         <td class="tc-s"></td>
@@ -745,15 +719,10 @@ const generateAdmissionFormHtml = (student) => {
         <td class="tc-m"></td>
       </tr>
     `;
-  }
-  html = html.replace(/\{\{#each previous_schools\}\}[\s\S]*?\{\{\/each\}\}/g, previousSchoolsHtml);
 
-  // 6. Fill all other placeholders
-  for (const [key, value] of Object.entries(placeholders)) {
-    html = html.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), escapeHtml(value));
-  }
-
-  return html;
+  return renderTemplate(templatePath, placeholders, (html) =>
+    html.replace(/\{\{#each previous_schools\}\}[\s\S]*?\{\{\/each\}\}/g, previousSchoolsHtml)
+  );
 };
 
 module.exports = {
@@ -764,4 +733,9 @@ module.exports = {
   generateFeeReceiptHtml,
   generateFeeReceipt,
   generateAdmissionFormHtml,
+  getLogoBase64,
+  clearDocumentCaches,
+  getDocumentCacheStats,
+  closePdfBrowser,
+  _setPuppeteerLoader,
 };

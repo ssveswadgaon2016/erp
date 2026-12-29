@@ -7,6 +7,8 @@ import {
   updateStudentById,
   deleteStudentById,
   getAdmissionFormHtml,
+  getPendingFeesOverview,
+  mapFeeStatus,
 } from '../../services/api';
 import PageHeader from '../../components/PageHeader';
 import DataTable from '../../components/DataTable';
@@ -20,6 +22,7 @@ import { exportRowsToPdf } from '../../utils/pdfExport';
 
 const AdminRTE = () => {
   const [students, setStudents] = useState([]);
+  const [feeStatusByStudent, setFeeStatusByStudent] = useState(new Map());
   const [selectedClass, setSelectedClass] = useState('All Classes');
   const [selectedStatus, setSelectedStatus] = useState('All Status');
   const [classOptions, setClassOptions] = useState([]);
@@ -87,8 +90,18 @@ const AdminRTE = () => {
     setError('');
 
     try {
-      const data = await getStudents({ limit: 1000, status: 'all', isRTE: true });
+      const [data, feeOverview] = await Promise.all([
+        getStudents({ limit: 1000, status: 'all', isRTE: true }),
+        getPendingFeesOverview().catch(() => null),
+      ]);
       setStudents(data);
+      if (feeOverview?.studentWiseDetails) {
+        setFeeStatusByStudent(
+          new Map(feeOverview.studentWiseDetails.map((row) => [row.id, mapFeeStatus(row.status)]))
+        );
+      } else {
+        setFeeStatusByStudent(new Map());
+      }
     } catch (err) {
       setError(err.message || 'Unable to load students.');
     } finally {
@@ -125,8 +138,11 @@ const AdminRTE = () => {
     if (selectedStatus !== 'All Status') {
       filtered = filtered.filter((student) => String(student.status).toLowerCase() === selectedStatus.toLowerCase());
     }
-    return filtered;
-  }, [students, selectedClass, selectedStatus]);
+    return filtered.map((student) => ({
+      ...student,
+      feeStatus: feeStatusByStudent.get(student.id) ?? student.feeStatus ?? null,
+    }));
+  }, [students, selectedClass, selectedStatus, feeStatusByStudent]);
 
   const selectedClassStats = useMemo(() => {
     const totalStudents = visibleStudents.length;
@@ -266,7 +282,11 @@ const AdminRTE = () => {
     { key: 'gender', label: 'Gender' },
     { key: 'phone', label: 'Phone' },
     { key: 'status', label: 'Status', render: (val) => <StatusBadge status={val} /> },
-    { key: 'feeStatus', label: 'Fee Status', render: (val) => <StatusBadge status={val} /> },
+    {
+      key: 'feeStatus',
+      label: 'Fee Status',
+      render: (val) => (val ? <StatusBadge status={val} /> : <span className="text-xs text-slate-400">—</span>),
+    },
     {
       key: 'actions',
       label: 'Actions',
@@ -318,7 +338,10 @@ const AdminRTE = () => {
         { header: 'Status', key: 'status' },
         { header: 'Fee Status', key: 'feeStatus' },
       ],
-      rows: visibleStudents,
+      rows: visibleStudents.map((student) => ({
+        ...student,
+        feeStatus: student.feeStatus || '—',
+      })),
     });
   };
 

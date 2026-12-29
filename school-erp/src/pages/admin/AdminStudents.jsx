@@ -7,6 +7,8 @@ import {
   updateStudentById,
   deleteStudentById,
   getAdmissionFormHtml,
+  getPendingFeesOverview,
+  mapFeeStatus,
 } from '../../services/api';
 import PageHeader from '../../components/PageHeader';
 import DataTable from '../../components/DataTable';
@@ -20,6 +22,8 @@ import { exportRowsToPdf } from '../../utils/pdfExport';
 
 const AdminStudents = () => {
   const [students, setStudents] = useState([]);
+  const [feeStatusByStudent, setFeeStatusByStudent] = useState(new Map());
+  const [feeOverviewLoaded, setFeeOverviewLoaded] = useState(false);
   const [selectedClass, setSelectedClass] = useState('All Classes');
   const [selectedStatus, setSelectedStatus] = useState('Active');
   const [classOptions, setClassOptions] = useState([]);
@@ -88,8 +92,20 @@ const AdminStudents = () => {
     setError('');
 
     try {
-      const data = await getStudents({ limit: 1000, status: 'all' });
+      const [data, feeOverview] = await Promise.all([
+        getStudents({ limit: 1000, status: 'all' }),
+        getPendingFeesOverview().catch(() => null),
+      ]);
       setStudents(data);
+      if (feeOverview?.studentWiseDetails) {
+        setFeeStatusByStudent(
+          new Map(feeOverview.studentWiseDetails.map((row) => [row.id, mapFeeStatus(row.status)]))
+        );
+        setFeeOverviewLoaded(true);
+      } else {
+        setFeeStatusByStudent(new Map());
+        setFeeOverviewLoaded(false);
+      }
     } catch (err) {
       setError(err.message || 'Unable to load students.');
     } finally {
@@ -134,20 +150,28 @@ const AdminStudents = () => {
     if (selectedStatus !== 'All Status') {
       filtered = filtered.filter((student) => String(student.status).toLowerCase() === selectedStatus.toLowerCase());
     }
-    return filtered;
-  }, [students, selectedClass, selectedStatus]);
+    return filtered.map((student) => ({
+      ...student,
+      feeStatus: feeStatusByStudent.get(student.id) ?? student.feeStatus ?? null,
+    }));
+  }, [students, selectedClass, selectedStatus, feeStatusByStudent]);
 
   const selectedClassStats = useMemo(() => {
     const totalStudents = visibleStudents.length;
     const activeStudents = visibleStudents.filter((student) => String(student.status).toLowerCase() === 'active').length;
-    const feePending = visibleStudents.filter((student) => String(student.feeStatus).toLowerCase() === 'pending').length;
+    const feePending = feeOverviewLoaded
+      ? visibleStudents.filter((student) => {
+          const st = String(student.feeStatus || '').toLowerCase();
+          return st === 'pending' || st === 'partial';
+        }).length
+      : null;
 
     return {
       totalStudents,
       activeStudents,
       feePending,
     };
-  }, [visibleStudents]);
+  }, [visibleStudents, feeOverviewLoaded]);
 
   useEffect(() => {
     if (selectedClass !== 'All Classes' && !classTabs.some((tab) => tab.name === selectedClass)) {
@@ -276,7 +300,11 @@ const AdminStudents = () => {
     { key: 'gender', label: 'Gender' },
     { key: 'phone', label: 'Phone' },
     { key: 'status', label: 'Status', render: (val) => <StatusBadge status={val} /> },
-    { key: 'feeStatus', label: 'Fee Status', render: (val) => <StatusBadge status={val} /> },
+    {
+      key: 'feeStatus',
+      label: 'Fee Status',
+      render: (val) => (val ? <StatusBadge status={val} /> : <span className="text-xs text-slate-400">—</span>),
+    },
     {
       key: 'actions',
       label: 'Actions',
@@ -317,7 +345,7 @@ const AdminStudents = () => {
         `Status Filter: ${selectedStatus}`,
         `Total Students: ${selectedClassStats.totalStudents}`,
         `Active Students: ${selectedClassStats.activeStudents}`,
-        `Fee Pending: ${selectedClassStats.feePending}`,
+        `Fee Pending: ${selectedClassStats.feePending ?? 'N/A'}`,
       ],
       columns: [
         { header: 'GR No', key: 'grNo' },
@@ -328,7 +356,10 @@ const AdminStudents = () => {
         { header: 'Status', key: 'status' },
         { header: 'Fee Status', key: 'feeStatus' },
       ],
-      rows: visibleStudents,
+      rows: visibleStudents.map((student) => ({
+        ...student,
+        feeStatus: student.feeStatus || '—',
+      })),
     });
   };
 
@@ -434,7 +465,7 @@ const AdminStudents = () => {
           </div>
           <div className="rounded-xl border border-slate-100 bg-amber-50 p-4">
             <p className="text-xs uppercase tracking-wide text-amber-700">Fee pending</p>
-            <p className="mt-1 text-2xl font-bold text-amber-700">{selectedClassStats.feePending}</p>
+            <p className="mt-1 text-2xl font-bold text-amber-700">{selectedClassStats.feePending ?? '—'}</p>
           </div>
         </div>
       </div>
