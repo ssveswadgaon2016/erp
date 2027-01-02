@@ -3,6 +3,8 @@ const { Expense, EXPENSE_CATEGORIES } = require('../models/Expense');
 const { ExpenseCategory } = require('../models/ExpenseCategory');
 const { FinancialAccount, FINANCIAL_ACCOUNT_TYPES } = require('../models/FinancialAccount');
 const { LedgerEntry } = require('../models/LedgerEntry');
+const SchoolSetting = require('../models/SchoolSetting');
+const { generateExpenseLedgerBillHtml } = require('../services/documentService');
 const { resolveActiveAcademicYear } = require('../services/feeCalculation.service');
 const {
   BUILT_IN_CATEGORY_LABELS,
@@ -93,7 +95,11 @@ const actorInfo = (req) => ({
 const assertExpenseReadOwnership = (expense, req) => {
   const role = String(req.user?.role || '').toLowerCase();
   if (role === 'admin') return;
-  if (role === 'clerk' && expense.createdBy && String(expense.createdBy) === String(req.user?._id)) {
+  const ownerId =
+    expense.createdBy && typeof expense.createdBy === 'object' && expense.createdBy._id !== undefined
+      ? expense.createdBy._id
+      : expense.createdBy;
+  if (role === 'clerk' && ownerId && String(ownerId) === String(req.user?._id)) {
     return;
   }
   throw createHttpError(403, 'You do not have permission to view this expense record.');
@@ -340,6 +346,69 @@ const getExpenseById = async (req, res) => {
 
     assertExpenseReadOwnership(expense, req);
     return sendSuccess(res, 200, 'Expense fetched', stripAttachmentBlobs(expense));
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+const getExpenseLedgerBillHtml = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!isValidObjectId(id)) throw createHttpError(400, 'Invalid expense id');
+
+    const expense = await Expense.findById(id)
+      .select('-attachments.fileData')
+      .populate('createdBy', 'name email role')
+      .populate('updatedBy', 'name email role')
+      .populate('reversedBy', 'name email role')
+      .lean();
+    if (!expense) throw createHttpError(404, 'Expense not found');
+
+    assertExpenseReadOwnership(expense, req);
+
+    const ledgerEntries = await LedgerEntry.find({
+      sourceId: expense._id,
+      sourceType: { $in: ['expense', 'expense_reversal', 'expense_settlement'] },
+    })
+      .sort({ entryDate: 1, createdAt: 1 })
+      .lean();
+
+    const accountIds = new Set();
+    if (expense.accountId) accountIds.add(String(expense.accountId));
+    for (const entry of ledgerEntries) {
+      if (entry.accountId) accountIds.add(String(entry.accountId));
+    }
+
+    const accountMap = {};
+    if (accountIds.size > 0) {
+      const accounts = await FinancialAccount.find({
+        _id: { $in: Array.from(accountIds) },
+      })
+        .select('name type')
+        .lean();
+      for (const acc of accounts) {
+        accountMap[String(acc._id)] = acc.type
+          ? `${acc.name} (${String(acc.type).toUpperCase()})`
+          : acc.name;
+      }
+    }
+
+    let schoolSetting = null;
+    try {
+      schoolSetting = await SchoolSetting.findOne().lean();
+    } catch {
+      schoolSetting = null;
+    }
+
+    const html = generateExpenseLedgerBillHtml(stripAttachmentBlobs(expense), {
+      ledgerEntries,
+      accountMap,
+      schoolSetting,
+    });
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(html);
   } catch (error) {
     return sendError(res, error);
   }
@@ -921,6 +990,7 @@ module.exports = {
   createExpense,
   getAllExpenses,
   getExpenseById,
+  getExpenseLedgerBillHtml,
   getExpenseAttachment,
   addExpenseAttachment,
   updateExpense,

@@ -725,6 +725,143 @@ const generateAdmissionFormHtml = (student) => {
   );
 };
 
+const formatInrCurrency = (amount) => {
+  const num = Number(amount) || 0;
+  return `₹${new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(num)}`;
+};
+
+const amountToWordsInr = (amount) => {
+  const safe = Math.abs(Number(amount) || 0);
+  const rounded = Math.round(safe * 100);
+  const rupees = Math.floor(rounded / 100);
+  const paise = rounded % 100;
+  const rupeePart = `Rupees ${numberToWords(rupees)}`;
+  if (paise > 0) {
+    return `${rupeePart} and ${numberToWords(paise)} Paise Only`;
+  }
+  return `${rupeePart} Only`;
+};
+
+const formatLedgerSourceLabel = (sourceType) => {
+  const map = {
+    expense: 'Expense Debit',
+    expense_reversal: 'Expense Reversal',
+    expense_settlement: 'Expense Settlement',
+  };
+  return map[String(sourceType || '').toLowerCase()] || String(sourceType || 'Ledger Entry');
+};
+
+const generateExpenseLedgerBillHtml = (expense = {}, options = {}) => {
+  const templatePath = path.join(TEMPLATES_DIR, 'expense_ledger_bill.html');
+  const { ledgerEntries = [], accountMap = {}, schoolSetting = null } = options;
+
+  const isReversed = String(expense.status || 'posted').trim().toLowerCase() === 'reversed';
+  const defaultSchoolName = 'Shree Swami Vivekanand English School';
+  const defaultSchoolAddress = 'Siddhnath Wadgaon, Tq.Gangapur Dist.Chhatrapati Sambhajinagar (M.S.)';
+
+  const rawSchoolName = String(schoolSetting?.schoolName || '').trim();
+  const schoolName = rawSchoolName && rawSchoolName.toLowerCase() !== 'school name'
+    ? rawSchoolName
+    : defaultSchoolName;
+  const schoolAddress = String(schoolSetting?.address || '').trim() || defaultSchoolAddress;
+  const contactParts = [];
+  if (schoolSetting?.phone) contactParts.push(`Phone: ${String(schoolSetting.phone).trim()}`);
+  if (schoolSetting?.email) contactParts.push(`Email: ${String(schoolSetting.email).trim()}`);
+  const schoolContact = contactParts.join(' | ');
+
+  const accountIdKey = expense.accountId ? String(expense.accountId) : '';
+  const accountName =
+    expense.accountNameSnapshot ||
+    (accountIdKey && accountMap[accountIdKey]) ||
+    'Unlinked (No Account Selected)';
+
+  const createdByObj = expense.createdBy && typeof expense.createdBy === 'object' ? expense.createdBy : null;
+  const recordedByName = createdByObj?.name || 'System';
+  const recordedByRole = createdByObj?.role ? String(createdByObj.role).toUpperCase() : '';
+  const recordedBy = recordedByRole ? `${recordedByName} (${recordedByRole})` : recordedByName;
+
+  const vendorName = String(expense.vendor?.name || '').trim() || '—';
+  const vendorContact = String(expense.vendor?.contact || '').trim() || '—';
+  const vendorInvoiceNo = String(expense.vendor?.invoiceNo || '').trim() || '—';
+  const attachmentCount = Array.isArray(expense.attachments) ? expense.attachments.length : 0;
+
+  const reversedByObj = expense.reversedBy && typeof expense.reversedBy === 'object' ? expense.reversedBy : null;
+  const reversalBannerHtml = isReversed
+    ? `<div class="reversal-banner"><strong>REVERSED VOUCHER:</strong> This expense was reversed${expense.reversedAt ? ` on ${escapeHtml(formatDate(expense.reversedAt))}` : ''}${reversedByObj?.name ? ` by ${escapeHtml(reversedByObj.name)}` : ''}. Reason: ${escapeHtml(expense.reversalReason || '—')}. Compensating credit entry (if account-linked) is listed below.</div>`
+    : '';
+  const reversedWatermarkHtml = isReversed ? '<div class="reversed-watermark">REVERSED</div>' : '';
+
+  const sortedEntries = [...ledgerEntries].sort((a, b) => {
+    const da = new Date(a.entryDate || a.createdAt || 0).getTime();
+    const db = new Date(b.entryDate || b.createdAt || 0).getTime();
+    if (da !== db) return da - db;
+    return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+  });
+
+  const ledgerRowsHtml = sortedEntries.length
+    ? sortedEntries
+        .map((entry) => {
+          const isDebit = String(entry.direction || '').toLowerCase() === 'debit';
+          const entryAccName =
+            accountMap[String(entry.accountId || '')] ||
+            expense.accountNameSnapshot ||
+            'Account';
+          const debitText = isDebit ? formatInrCurrency(entry.amount) : '—';
+          const creditText = !isDebit ? formatInrCurrency(entry.amount) : '—';
+          const refParts = [entry.referenceNo || '', entry.paymentMode ? String(entry.paymentMode).toUpperCase() : ''].filter(Boolean);
+          return `
+            <tr>
+              <td>${escapeHtml(formatDate(entry.entryDate || entry.createdAt))}</td>
+              <td><span class="${isDebit ? 'dir-debit' : 'dir-credit'}">${escapeHtml(formatLedgerSourceLabel(entry.sourceType))}</span></td>
+              <td>${escapeHtml(entryAccName)}</td>
+              <td>${escapeHtml(refParts.join(' / ') || '—')}</td>
+              <td>${escapeHtml(entry.description || '—')}</td>
+              <td class="num">${escapeHtml(debitText)}</td>
+              <td class="num">${escapeHtml(creditText)}</td>
+            </tr>
+          `;
+        })
+        .join('')
+    : '<tr><td colspan="7" class="empty-ledger">No financial account ledger entry linked (unlinked expense).</td></tr>';
+
+  const now = new Date();
+  const placeholders = {
+    school_name: schoolName,
+    school_address: schoolAddress,
+    school_contact: schoolContact,
+    voucher_no: expense.voucherNo || '—',
+    expense_date: formatDate(expense.date || expense.createdAt),
+    academic_year: expense.academicYear || '—',
+    status_label: isReversed ? 'Reversed' : 'Posted',
+    status_badge_class: isReversed ? 'status-reversed' : 'status-posted',
+    expense_title: expense.title || '—',
+    category_label: expense.categoryLabel || expense.category || '—',
+    payment_mode: String(expense.paymentMode || 'cash').toUpperCase(),
+    account_name: accountName,
+    vendor_invoice_no: vendorInvoiceNo,
+    vendor_name: vendorName,
+    vendor_name_short: vendorName === '—' ? 'Payee / Vendor' : vendorName,
+    vendor_contact: vendorContact,
+    recorded_by: recordedBy,
+    recorded_by_short: recordedByName,
+    attachment_count: attachmentCount > 0 ? `${attachmentCount} file(s)` : 'None',
+    notes: String(expense.notes || '').trim() || '—',
+    amount_formatted: formatInrCurrency(expense.amount),
+    amount_class: isReversed ? 'reversed' : '',
+    amount_in_words: amountToWordsInr(expense.amount),
+    printed_at: `${formatDate(now)} ${new Intl.DateTimeFormat('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }).format(now)}`,
+  };
+
+  const rendered = renderTemplate(templatePath, placeholders);
+  return rendered
+    .replace('<!--REVERSED_WATERMARK-->', reversedWatermarkHtml)
+    .replace('<!--REVERSAL_BANNER-->', reversalBannerHtml)
+    .replace('<!--LEDGER_ROWS-->', ledgerRowsHtml);
+};
+
 module.exports = {
   generateBonafideHtml,
   generateTC,
@@ -733,6 +870,7 @@ module.exports = {
   generateFeeReceiptHtml,
   generateFeeReceipt,
   generateAdmissionFormHtml,
+  generateExpenseLedgerBillHtml,
   getLogoBase64,
   clearDocumentCaches,
   getDocumentCacheStats,

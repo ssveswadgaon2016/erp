@@ -30,11 +30,12 @@ import FormInput from '../../components/FormInput';
 import SelectInput from '../../components/SelectInput';
 import Button from '../../components/Button';
 import {
-  Plus, Wallet, RotateCcw, Edit, ClipboardList, Paperclip, Download,
+  Plus, Wallet, RotateCcw, Edit, ClipboardList, Paperclip, Download, Printer,
   RefreshCw, Landmark, Tag, Upload, LayoutDashboard, HandCoins, ArrowLeftRight, History,
 } from 'lucide-react';
 import { exportRowsToPdf } from '../../utils/pdfExport';
 import { formatCurrency } from '../../utils/helpers';
+import { openPrintWindowShell, printExpenseLedgerBill } from '../../utils/printHtml';
 
 const generateAttemptKey = () =>
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -106,6 +107,8 @@ const AdminExpenses = () => {
   const [createOpen, setCreateOpen] = useState(false);
   const [createForm, setCreateForm] = useState(emptyCreateForm);
   const [creating, setCreating] = useState(false);
+  const [lastCreatedExpense, setLastCreatedExpense] = useState(null);
+  const [printingBillId, setPrintingBillId] = useState('');
   const createSavingRef = useRef(false);
   const attemptKeyRef = useRef('');
 
@@ -261,7 +264,20 @@ const AdminExpenses = () => {
     }
   };
 
-  const handleCreateSubmit = async () => {
+  const handlePrintBill = async (expenseId, existingWindow = null) => {
+    if (!expenseId) return;
+    setError('');
+    setPrintingBillId(String(expenseId));
+    try {
+      await printExpenseLedgerBill(expenseId, existingWindow);
+    } catch (err) {
+      setError(err.message || 'Unable to print expense ledger bill.');
+    } finally {
+      setPrintingBillId('');
+    }
+  };
+
+  const handleCreateSubmit = async (shouldPrint = false) => {
     if (createSavingRef.current) return;
     setError('');
     if (!createForm.title.trim()) return setError('Title is required.');
@@ -270,10 +286,16 @@ const AdminExpenses = () => {
     if (createForm.accountId && amt < 1) return setError('Account-linked expenses must be at least ₹1.');
     if (!attemptKeyRef.current) attemptKeyRef.current = generateAttemptKey();
 
+    // Open print window synchronously on user click to avoid popup blockers
+    const printWin = shouldPrint ? openPrintWindowShell() : null;
+    if (shouldPrint && !printWin) {
+      return setError('Please allow popups for this site to print the ledger bill.');
+    }
+
     createSavingRef.current = true;
     setCreating(true);
     try {
-      await createExpense(
+      const created = await createExpense(
         {
           title: createForm.title.trim(),
           category: createForm.category,
@@ -294,9 +316,22 @@ const AdminExpenses = () => {
       );
       attemptKeyRef.current = '';
       setCreateOpen(false);
-      setSuccessMsg('Expense posted successfully.');
+      setLastCreatedExpense(created || null);
+      setSuccessMsg(
+        created?.voucherNo
+          ? `Expense posted successfully (Voucher: ${created.voucherNo}).`
+          : 'Expense posted successfully.'
+      );
+      if (shouldPrint && created?._id) {
+        await handlePrintBill(created._id, printWin);
+      } else if (printWin) {
+        printWin.close();
+      }
       await loadAll();
     } catch (err) {
+      if (printWin) {
+        try { printWin.close(); } catch { /* ignore */ }
+      }
       setError(err.message || 'Unable to post expense.');
     } finally {
       createSavingRef.current = false;
@@ -582,6 +617,9 @@ const AdminExpenses = () => {
         const isReversed = String(row.status || 'posted') === 'reversed';
         return (
           <div className="flex items-center gap-1">
+            <button onClick={() => handlePrintBill(row._id)} disabled={printingBillId === String(row._id)} className="p-1.5 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-40" title="Print Ledger Bill">
+              <Printer className="w-4 h-4" />
+            </button>
             <button onClick={() => openEditModal(row)} disabled={isReversed} className="p-1.5 rounded hover:bg-blue-50 text-blue-600 disabled:opacity-30" title="Correct Expense">
               <Edit className="w-4 h-4" />
             </button>
@@ -611,7 +649,20 @@ const AdminExpenses = () => {
       </PageHeader>
 
       {error && <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg">{error}</div>}
-      {successMsg && <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm rounded-lg">{successMsg}</div>}
+      {successMsg && (
+        <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm rounded-lg flex flex-wrap items-center justify-between gap-2">
+          <span>{successMsg}</span>
+          {lastCreatedExpense?._id && (
+            <Button
+              variant="secondary"
+              onClick={() => handlePrintBill(lastCreatedExpense._id)}
+              disabled={printingBillId === String(lastCreatedExpense._id)}
+            >
+              <Printer className="w-4 h-4" /> {printingBillId === String(lastCreatedExpense._id) ? 'Opening...' : 'Print Ledger Bill'}
+            </Button>
+          )}
+        </div>
+      )}
 
       {activeTab !== 'overview' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
@@ -862,7 +913,10 @@ const AdminExpenses = () => {
         </div>
         <div className="flex justify-end gap-3 mt-5 pt-4 border-t border-slate-100">
           <Button variant="secondary" onClick={closeCreateModal} disabled={creating}>Cancel</Button>
-          <Button onClick={handleCreateSubmit} disabled={creating}>{creating ? 'Posting...' : 'Post Expense'}</Button>
+          <Button variant="secondary" onClick={() => handleCreateSubmit(true)} disabled={creating}>
+            <Printer className="w-4 h-4" /> {creating ? 'Posting...' : 'Post & Print Bill'}
+          </Button>
+          <Button onClick={() => handleCreateSubmit(false)} disabled={creating}>{creating ? 'Posting...' : 'Post Expense'}</Button>
         </div>
       </Modal>
 
@@ -915,6 +969,15 @@ const AdminExpenses = () => {
                 </p>
               </div>
             )}
+            <div className="flex justify-end">
+              <Button
+                variant="secondary"
+                onClick={() => handlePrintBill(selectedExpense._id)}
+                disabled={printingBillId === String(selectedExpense._id)}
+              >
+                <Printer className="w-4 h-4" /> {printingBillId === String(selectedExpense._id) ? 'Opening...' : 'Print Ledger Bill'}
+              </Button>
+            </div>
             <div>
               <div className="flex items-center justify-between mb-2">
                 <p className="font-semibold text-slate-700 flex items-center gap-1.5"><Paperclip className="w-4 h-4" /> Attachments ({selectedExpense.attachments?.length || 0}/5)</p>

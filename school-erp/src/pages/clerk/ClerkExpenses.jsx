@@ -14,8 +14,9 @@ import Modal from '../../components/Modal';
 import FormInput from '../../components/FormInput';
 import SelectInput from '../../components/SelectInput';
 import Button from '../../components/Button';
-import { Plus, Wallet, RefreshCw, ClipboardList, Paperclip, Upload } from 'lucide-react';
+import { Plus, Wallet, RefreshCw, ClipboardList, Paperclip, Upload, Printer } from 'lucide-react';
 import { formatCurrency } from '../../utils/helpers';
+import { openPrintWindowShell, printExpenseLedgerBill } from '../../utils/printHtml';
 
 const generateAttemptKey = () =>
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -66,6 +67,8 @@ const ClerkExpenses = () => {
   const [createOpen, setCreateOpen] = useState(false);
   const [form, setForm] = useState(emptyForm);
   const [saving, setSaving] = useState(false);
+  const [lastCreatedExpense, setLastCreatedExpense] = useState(null);
+  const [printingBillId, setPrintingBillId] = useState('');
   const savingRef = useRef(false);
   const attemptKeyRef = useRef('');
 
@@ -139,7 +142,20 @@ const ClerkExpenses = () => {
     }
   };
 
-  const handleSubmit = async () => {
+  const handlePrintBill = async (expenseId, existingWindow = null) => {
+    if (!expenseId) return;
+    setError('');
+    setPrintingBillId(String(expenseId));
+    try {
+      await printExpenseLedgerBill(expenseId, existingWindow);
+    } catch (err) {
+      setError(err.message || 'Unable to print expense ledger bill.');
+    } finally {
+      setPrintingBillId('');
+    }
+  };
+
+  const handleSubmit = async (shouldPrint = false) => {
     if (savingRef.current) return;
     setError('');
     if (!form.title.trim()) return setError('Title is required.');
@@ -148,10 +164,16 @@ const ClerkExpenses = () => {
     if (form.accountId && amt < 1) return setError('Account-linked expenses must be at least ₹1.');
     if (!attemptKeyRef.current) attemptKeyRef.current = generateAttemptKey();
 
+    // Open print window synchronously on user click to avoid popup blockers
+    const printWin = shouldPrint ? openPrintWindowShell() : null;
+    if (shouldPrint && !printWin) {
+      return setError('Please allow popups for this site to print the ledger bill.');
+    }
+
     savingRef.current = true;
     setSaving(true);
     try {
-      await createExpense(
+      const created = await createExpense(
         {
           title: form.title.trim(),
           category: form.category,
@@ -172,9 +194,22 @@ const ClerkExpenses = () => {
       );
       attemptKeyRef.current = '';
       setCreateOpen(false);
-      setSuccessMsg('Expense posted. Contact Admin if any correction or reversal is needed.');
+      setLastCreatedExpense(created || null);
+      setSuccessMsg(
+        created?.voucherNo
+          ? `Expense posted (Voucher: ${created.voucherNo}). Contact Admin if any correction or reversal is needed.`
+          : 'Expense posted. Contact Admin if any correction or reversal is needed.'
+      );
+      if (shouldPrint && created?._id) {
+        await handlePrintBill(created._id, printWin);
+      } else if (printWin) {
+        printWin.close();
+      }
       await loadData();
     } catch (err) {
+      if (printWin) {
+        try { printWin.close(); } catch { /* ignore */ }
+      }
       setError(err.message || 'Unable to submit expense.');
     } finally {
       savingRef.current = false;
@@ -264,9 +299,14 @@ const ClerkExpenses = () => {
       key: 'actions',
       label: 'Details',
       render: (_, row) => (
-        <button onClick={() => { setSelectedExpense(row); setDetailOpen(true); }} className="p-1.5 rounded hover:bg-slate-100 text-slate-600" title="View Details & Bills">
-          <ClipboardList className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button onClick={() => handlePrintBill(row._id)} disabled={printingBillId === String(row._id)} className="p-1.5 rounded hover:bg-slate-100 text-slate-700 disabled:opacity-40" title="Print Ledger Bill">
+            <Printer className="w-4 h-4" />
+          </button>
+          <button onClick={() => { setSelectedExpense(row); setDetailOpen(true); }} className="p-1.5 rounded hover:bg-slate-100 text-slate-600" title="View Details & Bills">
+            <ClipboardList className="w-4 h-4" />
+          </button>
+        </div>
       ),
     },
   ];
@@ -279,7 +319,20 @@ const ClerkExpenses = () => {
       </PageHeader>
 
       {error && <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg">{error}</div>}
-      {successMsg && <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm rounded-lg">{successMsg}</div>}
+      {successMsg && (
+        <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm rounded-lg flex flex-wrap items-center justify-between gap-2">
+          <span>{successMsg}</span>
+          {lastCreatedExpense?._id && (
+            <Button
+              variant="secondary"
+              onClick={() => handlePrintBill(lastCreatedExpense._id)}
+              disabled={printingBillId === String(lastCreatedExpense._id)}
+            >
+              <Printer className="w-4 h-4" /> {printingBillId === String(lastCreatedExpense._id) ? 'Opening...' : 'Print Ledger Bill'}
+            </Button>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
         <StatCard title="My Posted Total" value={formatCurrency(summary.totalExpense)} icon={Wallet} color="bg-rose-600" />
@@ -326,7 +379,10 @@ const ClerkExpenses = () => {
         </div>
         <div className="flex justify-end gap-3 mt-5 pt-4 border-t border-slate-100">
           <Button variant="secondary" onClick={closeCreate} disabled={saving}>Cancel</Button>
-          <Button onClick={handleSubmit} disabled={saving}>{saving ? 'Posting...' : 'Submit Expense'}</Button>
+          <Button variant="secondary" onClick={() => handleSubmit(true)} disabled={saving}>
+            <Printer className="w-4 h-4" /> {saving ? 'Posting...' : 'Submit & Print Bill'}
+          </Button>
+          <Button onClick={() => handleSubmit(false)} disabled={saving}>{saving ? 'Posting...' : 'Submit Expense'}</Button>
         </div>
       </Modal>
 
@@ -338,6 +394,15 @@ const ClerkExpenses = () => {
               <p><strong>Title:</strong> {selectedExpense.title}</p>
               <p><strong>Amount:</strong> {formatCurrency(selectedExpense.amount)} • <strong>Status:</strong> {selectedExpense.status || 'posted'}</p>
               <p><strong>Notes:</strong> {selectedExpense.notes || '—'}</p>
+            </div>
+            <div className="flex justify-end">
+              <Button
+                variant="secondary"
+                onClick={() => handlePrintBill(selectedExpense._id)}
+                disabled={printingBillId === String(selectedExpense._id)}
+              >
+                <Printer className="w-4 h-4" /> {printingBillId === String(selectedExpense._id) ? 'Opening...' : 'Print Ledger Bill'}
+              </Button>
             </div>
             <div>
               <div className="flex justify-between items-center mb-1">

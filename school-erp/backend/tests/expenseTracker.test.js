@@ -423,4 +423,115 @@ describe('WS4 — Expense Tracker (RBAC, Ledger Reconciliation, Audit, Idempoten
     assert.equal(att.status, 200);
     assert.equal(att.json.data.fileData, VALID_PNG_DATA_URL);
   });
+
+  it('generates printable Expense Ledger Bill HTML with RBAC, XSS escaping, paise words, and reversal ledger rows', async () => {
+    // Create financial account
+    const acc = await invokeApp(app, {
+      method: 'POST',
+      url: '/api/expenses/accounts',
+      headers: { Authorization: `Bearer ${tokens.admin}` },
+      body: { name: 'Main Cash', type: 'cash', openingBalance: 10000 },
+    });
+    assert.equal(acc.status, 201);
+
+    // Clerk A creates linked expense with fractional paise + XSS attempt + placeholder literal
+    const clerkExp = await invokeApp(app, {
+      method: 'POST',
+      url: '/api/expenses',
+      headers: { Authorization: `Bearer ${tokens.clerkA}` },
+      body: {
+        title: 'Lab Supplies <script>alert(1)</script> {{voucher_no}}',
+        category: 'other',
+        amount: 1250.5,
+        date: '2026-12-28',
+        paymentMode: 'cash',
+        accountId: acc.json.data._id,
+        vendor: { name: 'Sharma Traders', contact: '9876543210', invoiceNo: 'INV-77' },
+        notes: 'Urgent purchase',
+      },
+    });
+    assert.equal(clerkExp.status, 201);
+    const expId = clerkExp.json.data._id;
+    const voucherNo = clerkExp.json.data.voucherNo;
+
+    // Clerk A can print own bill
+    const ownBill = await invokeApp(app, {
+      url: `/api/expenses/${expId}/bill`,
+      headers: { Authorization: `Bearer ${tokens.clerkA}` },
+    });
+    assert.equal(ownBill.status, 200);
+    assert.ok(ownBill.text.includes(voucherNo));
+    assert.ok(ownBill.text.includes('1,250.50'));
+    assert.ok(ownBill.text.includes('Rupees One Thousand Two Hundred Fifty and Fifty Paise Only'));
+    assert.ok(ownBill.text.includes('Sharma Traders'));
+    assert.ok(ownBill.text.includes('INV-77'));
+    assert.ok(ownBill.text.includes('Expense Debit'));
+    assert.ok(ownBill.text.includes('Main Cash (CASH)'));
+    assert.equal(ownBill.text.includes('<script>alert(1)</script>'), false);
+    assert.ok(ownBill.text.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    // Unresolved template markers (excluding literal escaped user text) must not appear
+    assert.equal(ownBill.text.includes('<!--LEDGER_ROWS-->'), false);
+    assert.equal(ownBill.text.includes('<!--REVERSAL_BANNER-->'), false);
+    assert.equal(ownBill.text.includes('<!--REVERSED_WATERMARK-->'), false);
+
+    // Clerk B cannot print Clerk A's bill (403)
+    const crossClerk = await invokeApp(app, {
+      url: `/api/expenses/${expId}/bill`,
+      headers: { Authorization: `Bearer ${tokens.clerkB}` },
+    });
+    assert.equal(crossClerk.status, 403);
+
+    // Teacher cannot print expense bill (403)
+    const teacherBill = await invokeApp(app, {
+      url: `/api/expenses/${expId}/bill`,
+      headers: { Authorization: `Bearer ${tokens.teacher}` },
+    });
+    assert.equal(teacherBill.status, 403);
+
+    // Invalid and missing IDs
+    const badId = await invokeApp(app, {
+      url: '/api/expenses/not-an-id/bill',
+      headers: { Authorization: `Bearer ${tokens.admin}` },
+    });
+    assert.equal(badId.status, 400);
+    const missing = await invokeApp(app, {
+      url: '/api/expenses/000000000000000000009999/bill',
+      headers: { Authorization: `Bearer ${tokens.admin}` },
+    });
+    assert.equal(missing.status, 404);
+
+    // Reverse by Admin and confirm bill shows REVERSED banner + compensating credit row
+    const rev = await invokeApp(app, {
+      method: 'POST',
+      url: `/api/expenses/${expId}/reverse`,
+      headers: { Authorization: `Bearer ${tokens.admin}` },
+      body: { reason: 'Duplicate entry' },
+    });
+    assert.equal(rev.status, 200);
+
+    const revBill = await invokeApp(app, {
+      url: `/api/expenses/${expId}/bill`,
+      headers: { Authorization: `Bearer ${tokens.admin}` },
+    });
+    assert.equal(revBill.status, 200);
+    assert.ok(revBill.text.includes('REVERSED VOUCHER:'));
+    assert.ok(revBill.text.includes('Duplicate entry'));
+    assert.ok(revBill.text.includes('Expense Reversal'));
+
+    // Unlinked expense prints cleanly without error
+    const unlinked = await invokeApp(app, {
+      method: 'POST',
+      url: '/api/expenses',
+      headers: { Authorization: `Bearer ${tokens.admin}` },
+      body: { title: 'Petty Cash Tea', category: 'other', amount: 150, date: '2026-12-28', paymentMode: 'cash' },
+    });
+    assert.equal(unlinked.status, 201);
+    const unlinkedBill = await invokeApp(app, {
+      url: `/api/expenses/${unlinked.json.data._id}/bill`,
+      headers: { Authorization: `Bearer ${tokens.admin}` },
+    });
+    assert.equal(unlinkedBill.status, 200);
+    assert.ok(unlinkedBill.text.includes('No financial account ledger entry linked'));
+    assert.ok(unlinkedBill.text.includes('Rupees One Hundred Fifty Only'));
+  });
 });

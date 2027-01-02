@@ -708,6 +708,17 @@ export const getExpenseById = async (id) => {
   }
 };
 
+export const getExpenseLedgerBillHtml = async (id) => {
+  try {
+    const response = await apiClient.get(`/api/expenses/${id}/bill`, {
+      responseType: 'text',
+    });
+    return response.data;
+  } catch (error) {
+    throw new Error(getErrorMessage(error, 'Unable to fetch expense ledger bill.'));
+  }
+};
+
 export const updateExpenseById = async (id, payload) => {
   try {
     const response = await apiClient.put(`/api/expenses/${id}`, payload);

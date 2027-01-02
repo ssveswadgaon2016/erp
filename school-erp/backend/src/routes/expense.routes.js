@@ -4,6 +4,7 @@ const {
   createExpense,
   getAllExpenses,
   getExpenseById,
+  getExpenseLedgerBillHtml,
   getExpenseAttachment,
   addExpenseAttachment,
   updateExpense,
@@ -76,6 +77,7 @@ router.delete('/transfers/:transferId', allowRoles('admin'), deleteBlocked);
 
 router.get('/', allowRoles('admin', 'clerk'), getAllExpenses);
 router.post('/', allowRoles('admin', 'clerk'), createExpense);
+router.get('/:id/bill', allowRoles('admin', 'clerk'), getExpenseLedgerBillHtml);
 router.get('/:id', allowRoles('admin', 'clerk'), getExpenseById);
 router.put('/:id', allowRoles('admin'), updateExpense);
 router.post('/:id/reverse', allowRoles('admin'), reverseExpense);
